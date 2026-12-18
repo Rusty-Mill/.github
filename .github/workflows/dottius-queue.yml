@@ -68,6 +68,7 @@ jobs:
           private-key: ${{ secrets.DOTTIUS_QUEUE_PILOT_PRIVATE_KEY }}
           owner: Rusty-Mill
           repositories: ${{ inputs.repository }}
+          permission-actions: read
           permission-checks: read
           permission-contents: ${{ inputs.mode == 'enqueue' && 'write' || 'read' }}
           permission-pull-requests: ${{ inputs.mode == 'enqueue' && 'write' || 'read' }}
