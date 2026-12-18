@@ -1,0 +1,191 @@
+"""Operator-confirmed queue admission; never a replacement for repository policy."""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import quote, urlencode
+
+OWNER = "Rusty-Mill"
+OWNER_ID = 308844696
+INSTALLATION_ID = "187201990"
+APP_SLUG = "dottius-queue-pilot"
+CONFIG = Path(__file__).resolve().parents[1] / "queue/repositories.json"
+READ_QUERY = """query($name:String!,$number:Int!) {
+ repository(owner:"Rusty-Mill",name:$name) {
+  pullRequest(number:$number) { id headRefOid state isDraft baseRefName
+   isMergeQueueEnabled isInMergeQueue reviewDecision autoMergeRequest { enabledAt } }
+ }
+}"""
+ENQUEUE_QUERY = """mutation($id:ID!,$head:GitObjectID!) {
+ enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head,jump:false}) {
+  mergeQueueEntry { id }
+ }
+}"""
+
+
+class Refused(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def read_inputs(env, profiles):
+    name = env.get("TARGET_REPO", "")
+    mode = env.get("MODE", "")
+    number = env.get("PR_NUMBER", "")
+    head = env.get("REVIEWED_HEAD", "")
+    review = env.get("REVIEW_EVIDENCE", "")
+    authorization = env.get("AUTHORIZATION_EVIDENCE", "")
+    confirmed = env.get("ELIGIBILITY_CONFIRMED", "false")
+    require(re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) and name in profiles,
+            "Target not enrolled; no token may be minted.")
+    require(mode in {"verify_installation", "preflight", "enqueue"}, "Invalid mode.")
+    require(confirmed in {"false", "true"}, "Invalid confirmation.")
+    if mode == "verify_installation":
+        require(not any((number, head, review, authorization)) and confirmed == "false",
+                "Installation verification accepts no PR or approval inputs.")
+    else:
+        require(re.fullmatch(r"[1-9][0-9]{0,8}", number) and re.fullmatch(r"[a-f0-9]{40}", head),
+                "Expected PR number and full lower-case SHA.")
+    if mode == "enqueue":
+        require(confirmed == "true", "Operator eligibility confirmation required.")
+        for reference in (review, authorization):
+            require(0 < len(reference) <= 512 and reference.isprintable() and reference.strip() == reference,
+                    "Review and owner authorization references required.")
+    profile = profiles[name]
+    require(isinstance(profile.get("id"), int) and isinstance(profile.get("ruleset_id"), int)
+            and isinstance(profile.get("default_branch"), str) and profile["default_branch"]
+            and isinstance(profile.get("required_checks"), list) and profile["required_checks"],
+            "Incomplete repository policy profile.")
+    return name, mode, number, head, profile
+
+
+def api(path, *fields):
+    # Never log API response bodies or subprocess stderr: both may contain untrusted data.
+    result = subprocess.run(["gh", "api", path, *fields], capture_output=True, text=True, timeout=45)
+    require(result.returncode == 0, "GitHub API request failed; inspect before attempting any new dispatch.")
+    return json.loads(result.stdout)
+
+
+def verify_scope(call, name, profile, env):
+    require(env.get("INSTALLATION_ID") == INSTALLATION_ID and env.get("APP_SLUG") == APP_SLUG,
+            "Unexpected App or installation identity.")
+    full = f"{OWNER}/{name}"
+    scope = call("/installation/repositories?per_page=2")
+    repositories = scope.get("repositories", [])
+    require(scope.get("total_count") == 1 and len(repositories) == 1
+            and repositories[0].get("full_name") == full and repositories[0].get("id") == profile["id"],
+            "Token scope is not exactly the enrolled repository.")
+    repository = call(f"repos/{full}")
+    require(repository.get("id") == profile["id"] and repository.get("full_name") == full
+            and repository.get("owner", {}).get("id") == OWNER_ID
+            and repository.get("default_branch") == profile["default_branch"]
+            and repository.get("archived") is False and repository.get("disabled") is False,
+            "Target identity, default branch, or availability changed.")
+
+
+def preflight(call, name, number, head, profile):
+    full = f"{OWNER}/{name}"
+    repo = f"repos/{full}"
+    pr = call(f"{repo}/pulls/{number}")
+    require(pr.get("state") == "open" and pr.get("draft") is False and pr.get("mergeable_state") == "clean"
+            and pr.get("head", {}).get("sha") == head
+            and (pr.get("head", {}).get("repo") or {}).get("full_name") == full
+            and pr.get("base", {}).get("ref") == profile["default_branch"]
+            and (pr.get("base", {}).get("repo") or {}).get("id") == profile["id"],
+            "PR is not clean, same-repository, open, ready and at the reviewed head.")
+    ruleset = call(f"{repo}/rulesets/{profile['ruleset_id']}")
+    require(ruleset.get("enforcement") == "active" and ruleset.get("target") == "branch"
+            and ruleset.get("conditions", {}).get("ref_name") == {"include": ["~DEFAULT_BRANCH"], "exclude": []},
+            "Pinned default-branch ruleset changed.")
+    rules = ruleset.get("rules", [])
+    require(any(r.get("type") == "merge_queue" and r.get("parameters", {}).get("merge_method") == "MERGE" for r in rules),
+            "Protected merge-commit queue is not configured.")
+    checks = [c for r in rules if r.get("type") == "required_status_checks"
+              for c in r.get("parameters", {}).get("required_status_checks", [])]
+    expected = {(c["context"], c["integration_id"]) for c in profile["required_checks"]}
+    observed = {(c.get("context"), c.get("integration_id")) for c in checks}
+    require(len(checks) == len(expected) and observed == expected, "Required checks changed; re-enroll policy first.")
+    # Compare all effective rules (including organization rules) before checking CI.
+    # Refuse the page-size boundary rather than silently omitting later pages.
+    branch = quote(profile["default_branch"], safe="")
+    effective = call(f"{repo}/rules/branches/{branch}?per_page=100")
+    require(isinstance(effective, list) and len(effective) < 100, "Effective branch rules incomplete.")
+    require(any(r.get("ruleset_id") == profile["ruleset_id"] and r.get("type") == "merge_queue"
+                and r.get("parameters", {}).get("merge_method") == "MERGE" for r in effective),
+            "Pinned queue rule does not apply to the target branch.")
+    effective_checks = {(c.get("context"), c.get("integration_id"))
+                        for r in effective if r.get("type") == "required_status_checks"
+                        for c in r.get("parameters", {}).get("required_status_checks", [])}
+    require(effective_checks == expected, "Effective branch CI requirements changed.")
+    for context, integration in sorted(expected):
+        require(isinstance(context, str) and context and isinstance(integration, int), "Untrusted check provider.")
+        query = urlencode({"check_name": context, "filter": "latest", "per_page": 2})
+        result = call(f"{repo}/commits/{head}/check-runs?{query}")
+        runs = result.get("check_runs", [])
+        require(result.get("total_count") == 1 and len(runs) == 1, "Required check missing or ambiguous.")
+        check = runs[0]
+        require(check.get("name") == context and check.get("app", {}).get("id") == integration
+                and check.get("head_sha") == head and check.get("status") == "completed"
+                and check.get("conclusion") == "success", "Required exact-head check not green.")
+    result = call("graphql", "-f", f"name={name}", "-F", f"number={number}", "-f", f"query={READ_QUERY}")
+    require(not result.get("errors"), "PR queue state unavailable.")
+    state = ((result.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+    require(state.get("state") == "OPEN" and state.get("isDraft") is False and state.get("headRefOid") == head
+            and state.get("baseRefName") == profile["default_branch"] and state.get("isMergeQueueEnabled") is True
+            and state.get("isInMergeQueue") is False and "autoMergeRequest" in state and state["autoMergeRequest"] is None
+            and "reviewDecision" in state and state["reviewDecision"] in (None, "APPROVED")
+            and isinstance(state.get("id"), str) and state["id"], "PR queue state or review decision blocks admission.")
+    return state["id"]
+
+
+def execute(call, env, profiles):
+    name, mode, number, head, profile = read_inputs(env, profiles)
+    verify_scope(call, name, profile, env)
+    if mode == "verify_installation":
+        return {"mode": mode, "repository": f"{OWNER}/{name}", "installation": INSTALLATION_ID}
+    node = preflight(call, name, number, head, profile)
+    receipt = {"mode": mode, "repository": f"{OWNER}/{name}", "pr": int(number), "head": head,
+               "installation": INSTALLATION_ID, "app": APP_SLUG, "operator_confirmation": env.get("ELIGIBILITY_CONFIRMED") == "true"}
+    if mode == "preflight":
+        return receipt
+    # No retry: even a failed or missing acknowledgement may mean GitHub accepted the mutation.
+    try:
+        response = call("graphql", "-f", f"id={node}", "-f", f"head={head}", "-f", f"query={ENQUEUE_QUERY}")
+        entry = ((response.get("data") or {}).get("enqueuePullRequest") or {}).get("mergeQueueEntry") or {}
+        require(not response.get("errors") and isinstance(entry.get("id"), str) and entry["id"], "No native receipt.")
+    except Exception:
+        raise Refused("Enqueue acknowledgement unknown; reconcile native queue before any new dispatch. Do not retry.") from None
+    receipt["queue_entry"] = entry["id"]
+    receipt["review_reference_sha256"] = hashlib.sha256(env["REVIEW_EVIDENCE"].encode()).hexdigest()
+    receipt["authorization_reference_sha256"] = hashlib.sha256(env["AUTHORIZATION_EVIDENCE"].encode()).hexdigest()
+    receipt["protected_merge_group"] = "UNVERIFIED"
+    return receipt
+
+
+def main():
+    try:
+        profiles = json.loads(CONFIG.read_text())
+        if sys.argv[1:] == ["validate"]:
+            read_inputs(os.environ, profiles)
+        elif sys.argv[1:] == ["execute"]:
+            print(json.dumps(execute(api, os.environ, profiles), sort_keys=True))
+        else:
+            raise Refused("Invalid command.")
+    except Refused as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except (KeyError, TypeError, ValueError, OSError, subprocess.TimeoutExpired):
+        print("Missing or invalid evidence; admission stopped.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
