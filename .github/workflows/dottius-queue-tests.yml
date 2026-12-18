@@ -1,5 +1,7 @@
 name: Dottius queue offline tests
 on:
+  merge_group:
+    types: [checks_requested]
   pull_request:
   push:
 permissions:
