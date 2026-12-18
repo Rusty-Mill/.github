@@ -9,7 +9,21 @@
         "integration_id": 15368,
         "workflow_id": 343040942,
         "workflow_path": ".github/workflows/ci.yml",
-        "workflow_blob": "3f50fcac700178d53741428d5eb2687d30dcfad7"
+        "workflow_blob": "ae0c4af88b19cc6d651db3f49cf9624baab11c1a"
+      }
+    ]
+  },
+  "rusty-remind-me": {
+    "id": 1315457231,
+    "default_branch": "main",
+    "ruleset_id": 20209644,
+    "required_checks": [
+      {
+        "context": "required-gate",
+        "integration_id": 15368,
+        "workflow_id": 322622440,
+        "workflow_path": ".github/workflows/ci.yml",
+        "workflow_blob": "0c1b2817f34dbefc2791d12352e6e4272b07c22e"
       }
     ]
   }
