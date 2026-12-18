@@ -1,0 +1,8 @@
+{
+  "rusty_mill": {
+    "id": 1347460591,
+    "default_branch": "main",
+    "ruleset_id": 25803042,
+    "required_checks": [{"context": "required-gate", "integration_id": 15368}]
+  }
+}
