@@ -63,6 +63,14 @@ def read_inputs(env, profiles):
             and isinstance(profile.get("default_branch"), str) and profile["default_branch"]
             and isinstance(profile.get("required_checks"), list) and profile["required_checks"],
             "Incomplete repository policy profile.")
+    checks = profile["required_checks"]
+    for pin in checks:
+        require(type(pin.get("workflow_id")) is int and pin["workflow_id"] > 0
+                and re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", pin.get("workflow_path", ""))
+                and re.fullmatch(r"[0-9a-f]{40}", pin.get("workflow_blob", "")),
+                "Missing trusted workflow identity.")
+    require(len({(c["context"], c["integration_id"]) for c in checks}) == len(checks),
+            "Ambiguous check policy.")
     return name, mode, number, head, profile
 
 
@@ -88,6 +96,60 @@ def verify_scope(call, name, profile, env):
             and repository.get("default_branch") == profile["default_branch"]
             and repository.get("archived") is False and repository.get("disabled") is False,
             "Target identity, default branch, or availability changed.")
+
+
+def verify_workflow(call, repo, pr, number, head, pin, check):
+    """Resolve a check back to its Actions job, current run attempt and approved file."""
+    full = repo.removeprefix("repos/")
+    match = re.fullmatch(r"https://github\.com/" + re.escape(full)
+                         + r"/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)(?:\?pr=[0-9]+)?",
+                         check.get("details_url") or "")
+    require(match, "Missing canonical Actions job link.")
+    run_id, job_id = map(int, match.groups())
+    run_path = f"{repo}/actions/runs/{run_id}"
+    run = call(run_path)
+    attempt = run.get("run_attempt")
+    require(type(attempt) is int and attempt > 0, "Missing current attempt.")
+    job = None
+    for page in range(1, 11):
+        batch = call(f"{run_path}/attempts/{attempt}/jobs?per_page=100&page={page}")
+        jobs = batch.get("jobs")
+        require(isinstance(jobs, list), "Missing job list.")
+        job = next((item for item in jobs if item.get("id") == job_id), None)
+        if job or len(jobs) < 100:
+            break
+    require(job, "Gate job absent from the current attempt.")
+    check_id = check.get("id")
+    suite = (check.get("check_suite") or {}).get("id")
+    require(type(check_id) is int and check_id > 0 and type(suite) is int and suite > 0
+            and job.get("check_run_url") == f"https://api.github.com/{repo}/check-runs/{check_id}"
+            and job.get("id") == job_id and job.get("run_id") == run_id
+            and job.get("head_sha") == head and job.get("name") == pin["context"]
+            and job.get("status") == "completed" and job.get("conclusion") == "success",
+            "Required check does not identify the successful job.")
+    target_id = pr["base"]["repo"]["id"]
+    require(run.get("id") == run_id and run.get("check_suite_id") == suite
+            and run.get("workflow_id") == pin["workflow_id"] and run.get("path") == pin["workflow_path"]
+            and run.get("event") == "pull_request" and run.get("head_sha") == head
+            and run.get("repository", {}).get("id") == target_id
+            and run.get("head_repository", {}).get("id") == target_id
+            and run.get("status") == "completed" and run.get("conclusion") == "success",
+            "Untrusted workflow, event or run attempt.")
+    links = run.get("pull_requests") or []
+    require(len(links) == 1 and links[0].get("number") == int(number)
+            and links[0].get("head", {}).get("sha") == head
+            and links[0].get("base", {}).get("ref") == pr["base"]["ref"],
+            "Run lacks a unique link to this pull request.")
+    # GitHub evaluates pull_request workflows on a synthetic merge. Require an
+    # unchanged definition on both sides, including the run's recorded base.
+    for ref in dict.fromkeys([head, links[0]["base"].get("sha"), pr["base"].get("sha")]):
+        require(re.fullmatch(r"[0-9a-f]{40}", ref or ""), "Missing workflow revision.")
+        document = call(f"{repo}/contents/{pin['workflow_path']}?ref={ref}")
+        require(document.get("type") == "file" and document.get("path") == pin["workflow_path"]
+                and document.get("sha") == pin["workflow_blob"], "Workflow definition differs from enrollment.")
+    latest = call(run_path)
+    require(latest.get("run_attempt") == attempt and latest.get("status") == "completed"
+            and latest.get("conclusion") == "success", "CI changed during verification.")
 
 
 def preflight(call, name, number, head, profile):
@@ -134,6 +196,8 @@ def preflight(call, name, number, head, profile):
         require(check.get("name") == context and check.get("app", {}).get("id") == integration
                 and check.get("head_sha") == head and check.get("status") == "completed"
                 and check.get("conclusion") == "success", "Required exact-head check not green.")
+        pin = next(c for c in profile["required_checks"] if (c["context"], c["integration_id"]) == (context, integration))
+        verify_workflow(call, repo, pr, number, head, pin, check)
     result = call("graphql", "-f", f"name={name}", "-F", f"number={number}", "-f", f"query={READ_QUERY}")
     require(not result.get("errors"), "PR queue state unavailable.")
     state = ((result.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
