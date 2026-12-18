@@ -9,8 +9,11 @@ spec.loader.exec_module(q)
 HEAD = "a" * 40
 NAME = "example"
 FULL = f"Rusty-Mill/{NAME}"
+BASE = "b" * 40
+WORKFLOW = ".github/workflows/test.yml"
+PIN = {"workflow_id": 8, "workflow_path": WORKFLOW, "workflow_blob": "c" * 40}
 PROFILE = {"id": 10, "default_branch": "trunk", "ruleset_id": 20,
-           "required_checks": [{"context": "ci beta", "integration_id": 30}]}
+           "required_checks": [{"context": "ci beta", "integration_id": 30, **PIN}]}
 PROFILES = {NAME: PROFILE}
 RULES = [{"type": "merge_queue", "parameters": {"merge_method": "MERGE"}},
          {"type": "required_status_checks", "parameters": {"required_status_checks": PROFILE["required_checks"]}}]
@@ -29,12 +32,21 @@ class Fake:
                      "default_branch": "trunk", "archived": False, "disabled": False},
             "pr": {"state": "open", "draft": False, "mergeable_state": "clean",
                    "head": {"sha": HEAD, "repo": {"full_name": FULL}},
-                   "base": {"ref": "trunk", "repo": {"id": 10}}},
+                   "base": {"sha": BASE, "ref": "trunk", "repo": {"id": 10}}},
             "rules": {"enforcement": "active", "target": "branch",
                       "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
                       "rules": copy.deepcopy(RULES)},
             "effective": [dict(r, ruleset_id=20) for r in copy.deepcopy(RULES)],
-            "check": {"total_count": 1, "check_runs": [{"name": "ci beta", "app": {"id": 30},
+            "run": {"id": 11, "workflow_id": 8, "path": WORKFLOW, "run_attempt": 2,
+                    "repository": {"id": 10}, "head_repository": {"id": 10}, "event": "pull_request",
+                    "head_sha": HEAD, "check_suite_id": 13, "status": "completed", "conclusion": "success",
+                    "pull_requests": [{"number": 42, "head": {"sha": HEAD}, "base": {"ref": "trunk", "sha": BASE}}]},
+            "jobs": {"jobs": [{"id": 12, "run_id": 11, "name": "ci beta", "head_sha": HEAD,
+                               "status": "completed", "conclusion": "success",
+                               "check_run_url": f"https://api.github.com/repos/{FULL}/check-runs/14"}]},
+            "file": {"type": "file", "path": WORKFLOW, "sha": PIN["workflow_blob"]},
+            "check": {"total_count": 1, "check_runs": [{"name": "ci beta", "id": 14, "check_suite": {"id": 13},
+                      "details_url": f"https://github.com/{FULL}/actions/runs/11/job/12", "app": {"id": 30},
                       "head_sha": HEAD, "status": "completed", "conclusion": "success"}]},
             "state": {"data": {"repository": {"pullRequest": {"id": "PR_42", "headRefOid": HEAD,
                        "state": "OPEN", "isDraft": False, "baseRefName": "trunk", "isMergeQueueEnabled": True,
@@ -56,6 +68,12 @@ class Fake:
             key = "effective"
         elif path == f"repos/{FULL}/commits/{HEAD}/check-runs?check_name=ci+beta&filter=latest&per_page=2":
             key = "check"
+        elif path == f"repos/{FULL}/actions/runs/11":
+            key = "run"
+        elif path == f"repos/{FULL}/actions/runs/11/attempts/2/jobs?per_page=100&page=1":
+            key = "jobs"
+        elif path in (f"repos/{FULL}/contents/{WORKFLOW}?ref={HEAD}", f"repos/{FULL}/contents/{WORKFLOW}?ref={BASE}"):
+            key = "file"
         elif path == "graphql" and any(q.ENQUEUE_QUERY in a for a in args):
             self.mutations += 1
             key = "mutation"
@@ -74,6 +92,51 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(receipt["queue_entry"], "ENTRY")
         self.assertEqual(receipt["protected_merge_group"], "UNVERIFIED")
         self.assertEqual(f.mutations, 1)
+
+    def test_same_name_does_not_establish_provenance(self):
+        for key, changes in [
+            ("run", {"workflow_id": 99}), ("run", {"path": ".github/workflows/other.yml"}),
+            ("run", {"event": "push"}), ("run", {"check_suite_id": 999}),
+            ("run", {"head_repository": {"id": 99}}), ("run", {"pull_requests": []}),
+            ("run", {"head_sha": BASE}), ("run", {"status": "in_progress"}),
+            ("jobs", {"jobs": []}), ("file", {"sha": "d" * 40}),
+        ]:
+            with self.subTest(changes=changes):
+                f = Fake()
+                f.data[key].update(changes)
+                with self.assertRaises(q.Refused):
+                    q.execute(f, ENV, PROFILES)
+                self.assertEqual(f.mutations, 0)
+
+    def test_stale_attempt_and_wrong_check(self):
+        for kind in ("attempt", "check", "pr", "head_file", "base_file"):
+            with self.subTest(kind=kind):
+                f = Fake()
+                if kind == "check":
+                    f.data["jobs"]["jobs"][0]["check_run_url"] += "5"
+                if kind == "pr":
+                    f.data["run"]["pull_requests"][0]["number"] = 43
+
+                def changing(path, *args):
+                    result = f(path, *args)
+                    if kind == "attempt" and path.endswith("/runs/11") and f.calls.count((path, args)) == 2:
+                        return dict(result, run_attempt=3)
+                    if (kind == "head_file" and path.endswith("ref=" + HEAD)
+                            or kind == "base_file" and path.endswith("ref=" + BASE)):
+                        return dict(result, sha="e" * 40)
+                    return result
+
+                with self.assertRaises(q.Refused):
+                    q.execute(changing, ENV, PROFILES)
+                self.assertEqual(f.mutations, 0)
+
+    def test_unpinned_gate_refused_before_api(self):
+        profiles = copy.deepcopy(PROFILES)
+        del profiles[NAME]["required_checks"][0]["workflow_blob"]
+        f = Fake()
+        with self.assertRaises(q.Refused):
+            q.execute(f, ENV, profiles)
+        self.assertEqual(f.calls, [])
 
     def test_dry_run(self):
         f = Fake()
