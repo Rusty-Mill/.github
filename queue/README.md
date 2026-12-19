@@ -1,16 +1,37 @@
-# Organization queue: source-only preparation
+# Scheduled organization queue
 
-This is one manual dispatch workflow hosted by Rusty-Mill/.github. It never checks out target PR code. It is not an unattended controller, queue watcher replacement, or deployment. The prior Rusty Mill pilot (#2464, #2467, #2466) remains unchanged.
+GitHub Actions scans the enrolled repositories every ten minutes on the protected default branch. Scheduling can be delayed. No interactive account, workflow_dispatch, external dispatcher, or Actions write grant is needed. The App is the queue writer. The host token only reads the host checkout and schedule history. No target code runs.
 
-## Activation (separate owner authorization)
+## Manual canary
 
-The host currently uses default branch `add-profile-readme`, not main. Before enabling anything:
+The existing `dottius-queue.yml` dispatch remains available while `DOTTIUS_ORG_QUEUE_ENABLED=true` and `DOTTIUS_APP_QUEUE` is unset. Keep environment approval enabled for the canary. Both paths use the same eligibility checks. Select one enrolled repository and run preflight with its PR number and full reviewed SHA. Leave evidence blank and confirmation off. Installation verification also leaves the PR and SHA blank.
 
-1. Protect the host default branch and review all source changes independently; ensure no untrusted actor can change the workflow, scripts or registry. Configure the named `dottius-organization-queue` environment to permit only the protected default branch and require human owner approval, with no self-approval or bypass.
-2. Configure the existing App key **only** as the environment secret `DOTTIUS_QUEUE_PILOT_PRIVATE_KEY` in the new host. Do not create a same-name repository or organization secret. Do not copy secrets into PRs or logs. Leave the existing pilot's settings untouched.
-3. Confirm the existing installation (187201990) and App (5980572, dottius-queue-pilot) already authorize the selected target. The token requests the pilot's permissions plus read-only Checks and Actions for cross-repository CI receipt verification. If either read permission is missing, stop for owner approval; do not change installation permissions as part of this PR. No App or key settings are changed by source.
-4. Confirm each repository profile and effective branch policies, including legacy branch protection if applicable, under existing governance. The source registry contains the previously proven rusty_mill ruleset as a starting profile; it is not a claim that any central-hosted live dispatch has succeeded.
-5. Only after source integration, configuration verification and separate activation authorization, set the host repository variable `DOTTIUS_ORG_QUEUE_ENABLED=true`. Missing/false remains disabled.
+For a separately authorized single enqueue, supply both evidence references, confirm eligibility and obtain approval in the protected environment. Preserve the receipt, reconcile the native entry and check merge-group CI. Never retry an ambiguous result.
+
+## Standing authorization for automatic admission
+
+The owner chose GitHub as the authority for automatic queueing on 2026-12-19. Policy `github-pr-v1` covers all eligible PRs in the registry at one reviewed host revision. The manual canary and a passing review or CI run confer no scheduled authority.
+
+Only after owner authorization for that revision, an environment administrator sets `DOTTIUS_GITHUB_POLICY_GRANT` in the protected `dottius-organization-queue` environment to `github-pr-v1:<full lowercase host commit SHA>`. Use the merged host default-branch SHA. Keep this setting exclusively in the environment and restrict its administration to trusted operators. The workflow trusts GitHub secret administration and cannot identify who set a secret or distinguish a same-name fallback. Do not create repository or organization copies.
+
+Every host revision needs a matching grant, including changes to enrollment or policy. Without a match the scheduler requests read permissions and performs preflight only, even in enqueue mode. No per-PR owner click is required under the grant. To revoke, disable the scheduled workflow, cancel in-flight runs, remove the grant and reconcile any queued entries. Running jobs can retain their original inputs and tokens until stopped.
+
+## Cutover
+
+1. Stop the previous manual pilot and any competing enqueue writers. Finish or cancel pending jobs, set the old repository variable `DOTTIUS_ORG_QUEUE_ENABLED=false` and leave it false. Review outstanding holds and dependencies in chat and Mill Board and mark affected PRs in GitHub before enabling writes.
+2. Merge this change through protected review and CI. Verify the manual workflow is disabled and only the scheduled workflow can enter the environment. Keep default branch protection, the environment restriction to `add-profile-readme`, the existing environment-only App key and all target rules. Remove the required reviewer on `dottius-organization-queue` only after the legacy route is disabled. Review future host workflow changes as privileged code.
+3. Set the repository variable `DOTTIUS_APP_QUEUE` to `observe` for a read-only scan, then configure the standing grant and set `enqueue` for automatic admission. Missing or other values disable scanning. Check run logs for scope, preflights, queue entry IDs and token cleanup. To pause, disable the workflow and cancel active runs. Disabling future runs does not remove queued entries.
+4. Superseded runs and missing predecessors stop before token creation. Only a completed successful first attempt of the immediate predecessor allows automatic continuation. A later successful rerun, missing attempt, failure, cancellation or skip requires explicit reconciliation. Reconcile actual queue entries and pending holds before setting `DOTTIUS_RECONCILED_RUN` to the latest completed schedule ID. An acknowledgement applies only to that ID. Never rerun a historical job to force admission.
+
+## GitHub is authoritative
+
+Before granting writes, transfer all existing holds, pending scope decisions and unresolved dependencies to the affected GitHub PRs. From cutover onward, record new restrictions in GitHub first. Anyone awaiting a scope decision must mark the PR draft or apply a hold before it becomes eligible. Keep it blocked until the decision or dependency is resolved. Mill Board and chat are informational for this policy. A restriction recorded only there cannot prevent admission. If the team cannot maintain this rule, leave the grant unset.
+
+* **Hold** a PR by marking it draft, adding a label such as `hold`, or putting `/hold` on its own line in the description or conversation. All labels conservatively block admission. Remove the label or edit away the marker to release it.
+* **Dependencies** use a line such as `Depends on #123` in the PR description or a comment. Keep it until the dependency merges, then remove it. Use a hold for any pending scope decision. External notes, linked issue relationships and unstructured prose are not evaluated. Use a label for urgent holds and check whether the PR has already entered GitHub's queue.
+* Independent review requires a clean, completed full-SHA Codex summary from the pinned bot and App, or an exact-head independent member, owner or collaborator approval. A stale or adverse Codex summary, requested changes, unresolved threads or prior queue activity blocks automatic submission. Short SHA comments alone are insufficient.
+* Every candidate gets a preflight and a fresh check before submission. GitHub enforces the expected head atomically. Labels, reviews, holds and the base can change after the last read. Native merge-group CI remains mandatory. The queue entry ID proves admission only.
+* Each scan supports fewer than 100 open PRs per repository and fewer than 100 reviews and 100 comments per PR. Only an explicitly empty, complete GraphQL timeline filtered to queue additions and removals permits admission. Over-limit evidence fails closed. Reconcile previous queue activity separately. Do not infer a merge from the scan result.
 
 ## Enrollment
 
@@ -20,7 +41,7 @@ The registry includes `rusty_mill` and `rusty-remind-me`. Installation access al
 
 ### Trusted CI for each required check
 
-Enroll the numeric Actions workflow ID, workflow path and reviewed Git blob SHA of the YAML file alongside each context and provider. See the pinned definitions for [rusty_mill](https://github.com/Rusty-Mill/rusty_mill/blob/1c7320b3591d6926fa1258222c491cf7dce838a9/.github/workflows/ci.yml) and [rusty-remind-me](https://github.com/Rusty-Mill/rusty-remind-me/blob/37214168bfbb3f2e0678cba7b313795d5fda8c80/.github/workflows/ci.yml). Review the pin independently before activation.
+Enroll the numeric Actions workflow ID, workflow path and reviewed Git blob SHA of the YAML file alongside each context and provider. See the pinned definitions for [rusty_mill](https://github.com/Rusty-Mill/rusty_mill/blob/1c7320b3591d6926fa1258222c491cf7dce838a9/.github/workflows/ci.yml) and [rusty-remind-me](https://github.com/Rusty-Mill/rusty-remind-me/blob/c6b0d2820001b847b5e19bb829f7360c7cf6c901/.github/workflows/ci.yml). Review the pin independently before activation.
 
 The gate follows the canonical check details link to a job in the current run attempt, verifies its check-run URL and suite, and requires a successful pull_request run for this repository, PR, target branch and head. It requires the enrolled workflow blob at the PR head, the run's recorded base, the PR's reported base and the live default-branch tip. The PR base may lag behind the branch. An older base is acceptable if the workflow is unchanged. A changed CI file, missing PR association, ambiguous evidence or job outside the first 1,000 records blocks admission. Review policy updates separately when CI changes. Use the repository's existing protected process for CI-changing PRs.
 
@@ -28,15 +49,6 @@ Preflight and enqueue resolve the default branch independently of the PR, then r
 
 These checks cover the top-level workflow file only. They do not attest to every script, action, dependency or checkout used by its jobs. No target content is executed. Keep independent review and native merge-group CI in place.
 
-## Operator procedure
-
-- verify_installation: select enrolled target; leave all PR/review/authorization inputs blank and confirmation off. No PR access or enqueue.
-- preflight (default): select target, PR and full exact reviewed head. Checks machine-observable eligibility without mutation.
-- enqueue: provide the exact PR/head, references to independent review and owner authorization, and confirm review findings, current holds, dependencies and authorization are clear. Protected environment approver must inspect these references and confirm freshness and scope immediately before approving the job. These inputs are **human attestations**, not authenticated automated review/Board evidence; a reference string alone does not constitute evidence. The job also refuses native review changes requested or required. Never use this route for unattended automation.
-- PR state, trusted required checks and queue state are re-read in the write job. GitHub atomically enforces expectedHeadOid at submission. No claim is made that external review revocation or Board holds are atomically bound to the native mutation; operator authorization is mandatory.
-- The receipt records target, head, App, installation, hashes of operator-provided references and native entry ID. Review and preserve the protected merge-group run separately. The authoritative entry-to-group linkage remains unknown; no controller admission claim follows from this receipt.
-- Ambiguous acknowledgements stop; reconcile native queue and audit logs before any separately approved new attempt. Never retry a failed call blindly.
-
 ## Validation
 
-Run `python3 -m unittest discover -s tests -v`. The separate offline test workflow has no key, no access to the App environment and no enqueue path. Tests use synthetic API responses and do not contact GitHub. Hosted dispatch, secret scope and installation authorization on the new host remain unverified. Existing live pilot validation need not be repeated merely to confirm the old route. A separately authorized read-only check on the new host may be needed to validate the changed credential context.
+Run `python3 -m unittest discover -s tests -v`. The offline test workflow has no App key and cannot enqueue.

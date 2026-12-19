@@ -1,0 +1,82 @@
+name: Dottius scheduled organization queue
+on:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+permissions: {}
+concurrency:
+  group: dottius-organization-queue
+  cancel-in-progress: false
+
+jobs:
+  registry:
+    if: >-
+      github.repository == 'Rusty-Mill/.github' &&
+      github.event_name == 'schedule' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/add-profile-readme' &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.DOTTIUS_ORG_QUEUE_ENABLED == 'false' &&
+      (vars.DOTTIUS_APP_QUEUE == 'observe' || vars.DOTTIUS_APP_QUEUE == 'enqueue')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Stop after an interrupted or failed schedule until reconciled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECONCILED_RUN: ${{ vars.DOTTIUS_RECONCILED_RUN }}
+        run: python3 scripts/dottius_queue.py history
+      - id: targets
+        run: |
+          python3 scripts/dottius_queue.py registry >> "$GITHUB_OUTPUT"
+
+  queue:
+    needs: registry
+    if: github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.registry.outputs.targets) }}
+    environment: dottius-organization-queue
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      TARGET_REPO: ${{ matrix.target }}
+      QUEUE_MODE: ${{ vars.DOTTIUS_APP_QUEUE }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Limit access to the approved host revision
+        id: policy
+        env:
+          POLICY_GRANT: ${{ secrets.DOTTIUS_GITHUB_POLICY_GRANT }}
+        run: python3 scripts/dottius_queue.py permissions >> "$GITHUB_OUTPUT"
+      - name: Mint token limited to the enrolled target
+        if: steps.policy.outputs.access == 'read' || steps.policy.outputs.access == 'write'
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          app-id: '5980572'
+          private-key: ${{ secrets.DOTTIUS_QUEUE_PILOT_PRIVATE_KEY }}
+          owner: Rusty-Mill
+          repositories: ${{ matrix.target }}
+          permission-actions: read
+          permission-checks: read
+          permission-contents: ${{ steps.policy.outputs.access }}
+          permission-pull-requests: ${{ steps.policy.outputs.access }}
+          permission-merge-queues: ${{ steps.policy.outputs.access }}
+      - name: Verify scope and scan open PRs
+        env:
+          POLICY_GRANT: ${{ secrets.DOTTIUS_GITHUB_POLICY_GRANT }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          INSTALLATION_ID: ${{ steps.app.outputs.installation-id }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: python3 scripts/dottius_queue.py scan
