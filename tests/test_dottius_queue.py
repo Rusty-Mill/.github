@@ -10,6 +10,7 @@ HEAD = "a" * 40
 NAME = "example"
 FULL = f"Rusty-Mill/{NAME}"
 BASE = "b" * 40
+TIP = "d" * 40
 WORKFLOW = ".github/workflows/test.yml"
 PIN = {"workflow_id": 8, "workflow_path": WORKFLOW, "workflow_blob": "c" * 40}
 PROFILE = {"id": 10, "default_branch": "trunk", "ruleset_id": 20,
@@ -30,6 +31,7 @@ class Fake:
             "scope": {"total_count": 1, "repositories": [{"full_name": FULL, "id": 10}]},
             "repo": {"full_name": FULL, "id": 10, "owner": {"id": q.OWNER_ID},
                      "default_branch": "trunk", "archived": False, "disabled": False},
+            "branch": {"name": "trunk", "commit": {"sha": TIP}},
             "pr": {"state": "open", "draft": False, "mergeable_state": "clean",
                    "head": {"sha": HEAD, "repo": {"full_name": FULL}},
                    "base": {"sha": BASE, "ref": "trunk", "repo": {"id": 10}}},
@@ -48,9 +50,11 @@ class Fake:
             "check": {"total_count": 1, "check_runs": [{"name": "ci beta", "id": 14, "check_suite": {"id": 13},
                       "details_url": f"https://github.com/{FULL}/actions/runs/11/job/12", "app": {"id": 30},
                       "head_sha": HEAD, "status": "completed", "conclusion": "success"}]},
-            "state": {"data": {"repository": {"pullRequest": {"id": "PR_42", "headRefOid": HEAD,
-                       "state": "OPEN", "isDraft": False, "baseRefName": "trunk", "isMergeQueueEnabled": True,
-                       "isInMergeQueue": False, "reviewDecision": None, "autoMergeRequest": None}}}},
+            "state": {"data": {"repository": {
+                "defaultBranchRef": {"name": "trunk", "target": {"oid": TIP}},
+                "pullRequest": {"id": "PR_42", "headRefOid": HEAD,
+                                "state": "OPEN", "isDraft": False, "baseRefName": "trunk", "isMergeQueueEnabled": True,
+                                "isInMergeQueue": False, "reviewDecision": None, "autoMergeRequest": None}}}},
             "mutation": {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "ENTRY"}}}}
         }
 
@@ -62,6 +66,10 @@ class Fake:
             key = "repo"
         elif path == f"repos/{FULL}/pulls/42":
             key = "pr"
+        elif path == f"repos/{FULL}/branches/trunk":
+            key = "branch"
+        elif path == f"repos/{FULL}/contents/{WORKFLOW}?ref={TIP}":
+            return self.data.get("tip_file", self.data["file"])
         elif path == f"repos/{FULL}/rulesets/20":
             key = "rules"
         elif path == f"repos/{FULL}/rules/branches/trunk?per_page=100":
@@ -92,6 +100,45 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(receipt["queue_entry"], "ENTRY")
         self.assertEqual(receipt["protected_merge_group"], "UNVERIFIED")
         self.assertEqual(f.mutations, 1)
+
+    def test_live_workflow_drift_blocks_both_modes(self):
+        # The PR and its CI run still report the same historical base (#545).
+        for mode in ("preflight", "enqueue"):
+            with self.subTest(mode=mode):
+                f = Fake()
+                f.data["tip_file"] = dict(f.data["file"], sha="e" * 40)
+                with self.assertRaisesRegex(q.Refused, "Workflow definition"):
+                    q.execute(f, dict(ENV, MODE=mode), PROFILES)
+                self.assertEqual(f.mutations, 0)
+
+    def test_refreshing_pin_does_not_admit_old_ci(self):
+        f = Fake()
+        profiles = copy.deepcopy(PROFILES)
+        profiles[NAME]["required_checks"][0]["workflow_blob"] = "e" * 40
+        f.data["tip_file"] = dict(f.data["file"], sha="e" * 40)
+        with self.assertRaisesRegex(q.Refused, "Workflow definition"):
+            q.execute(f, ENV, profiles)
+        self.assertEqual(f.mutations, 0)
+
+    def test_untrusted_live_branch(self):
+        for branch in (None, {}, {"name": "other", "commit": {"sha": TIP}},
+                       {"name": "trunk", "commit": None}, {"name": "trunk", "commit": {"sha": "bad"}}):
+            with self.subTest(branch=branch):
+                f = Fake()
+                f.data["branch"] = branch
+                with self.assertRaises(q.Refused):
+                    q.execute(f, ENV, PROFILES)
+                self.assertEqual(f.mutations, 0)
+
+    def test_default_branch_changed_during_checks(self):
+        for ref in (None, {"name": "other", "target": {"oid": TIP}},
+                    {"name": "trunk", "target": None}, {"name": "trunk", "target": {"oid": BASE}}):
+            with self.subTest(ref=ref):
+                f = Fake()
+                f.data["state"]["data"]["repository"]["defaultBranchRef"] = ref
+                with self.assertRaises(q.Refused):
+                    q.execute(f, ENV, PROFILES)
+                self.assertEqual(f.mutations, 0)
 
     def test_same_name_does_not_establish_provenance(self):
         for key, changes in [
@@ -142,6 +189,7 @@ class QueueTests(unittest.TestCase):
         f = Fake()
         receipt = q.execute(f, dict(ENV, MODE="preflight"), PROFILES)
         self.assertNotIn("queue_entry", receipt)
+        self.assertEqual(receipt["default_branch_sha"], TIP)
         self.assertEqual(f.mutations, 0)
 
     def test_verify_only(self):

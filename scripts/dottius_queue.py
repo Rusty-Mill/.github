@@ -15,6 +15,7 @@ APP_SLUG = "dottius-queue-pilot"
 CONFIG = Path(__file__).resolve().parents[1] / "queue/repositories.json"
 READ_QUERY = """query($name:String!,$number:Int!) {
  repository(owner:"Rusty-Mill",name:$name) {
+  defaultBranchRef { name target { oid } }
   pullRequest(number:$number) { id headRefOid state isDraft baseRefName
    isMergeQueueEnabled isInMergeQueue reviewDecision autoMergeRequest { enabledAt } }
  }
@@ -98,7 +99,7 @@ def verify_scope(call, name, profile, env):
             "Target identity, default branch, or availability changed.")
 
 
-def verify_workflow(call, repo, pr, number, head, pin, check):
+def verify_workflow(call, repo, pr, number, head, pin, check, tip):
     """Resolve a check back to its Actions job, current run attempt and approved file."""
     full = repo.removeprefix("repos/")
     match = re.fullmatch(r"https://github\.com/" + re.escape(full)
@@ -141,8 +142,8 @@ def verify_workflow(call, repo, pr, number, head, pin, check):
             and links[0].get("base", {}).get("ref") == pr["base"]["ref"],
             "Run lacks a unique link to this pull request.")
     # GitHub evaluates pull_request workflows on a synthetic merge. Require an
-    # unchanged definition on both sides, including the run's recorded base.
-    for ref in dict.fromkeys([head, links[0]["base"].get("sha"), pr["base"].get("sha")]):
+    # unchanged definition at the head, recorded bases and live branch tip.
+    for ref in dict.fromkeys([head, links[0]["base"].get("sha"), pr["base"].get("sha"), tip]):
         require(re.fullmatch(r"[0-9a-f]{40}", ref or ""), "Missing workflow revision.")
         document = call(f"{repo}/contents/{pin['workflow_path']}?ref={ref}")
         require(document.get("type") == "file" and document.get("path") == pin["workflow_path"]
@@ -177,6 +178,12 @@ def preflight(call, name, number, head, profile):
     # Compare all effective rules (including organization rules) before checking CI.
     # Refuse the page-size boundary rather than silently omitting later pages.
     branch = quote(profile["default_branch"], safe="")
+    # PR base.sha may still identify an older commit after the branch advances.
+    live = call(f"{repo}/branches/{branch}")
+    require(isinstance(live, dict) and live.get("name") == profile["default_branch"]
+            and isinstance(live.get("commit"), dict), "Missing or unexpected default branch.")
+    tip = live["commit"].get("sha")
+    require(isinstance(tip, str) and re.fullmatch(r"[0-9a-f]{40}", tip), "Invalid default branch SHA.")
     effective = call(f"{repo}/rules/branches/{branch}?per_page=100")
     require(isinstance(effective, list) and len(effective) < 100, "Effective branch rules incomplete.")
     require(any(r.get("ruleset_id") == profile["ruleset_id"] and r.get("type") == "merge_queue"
@@ -197,16 +204,20 @@ def preflight(call, name, number, head, profile):
                 and check.get("head_sha") == head and check.get("status") == "completed"
                 and check.get("conclusion") == "success", "Required exact-head check not green.")
         pin = next(c for c in profile["required_checks"] if (c["context"], c["integration_id"]) == (context, integration))
-        verify_workflow(call, repo, pr, number, head, pin, check)
+        verify_workflow(call, repo, pr, number, head, pin, check, tip)
     result = call("graphql", "-f", f"name={name}", "-F", f"number={number}", "-f", f"query={READ_QUERY}")
     require(not result.get("errors"), "PR queue state unavailable.")
-    state = ((result.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+    repository = (result.get("data") or {}).get("repository") or {}
+    current = repository.get("defaultBranchRef") or {}
+    require(current.get("name") == profile["default_branch"] and (current.get("target") or {}).get("oid") == tip,
+            "Default branch changed or unavailable during verification.")
+    state = repository.get("pullRequest") or {}
     require(state.get("state") == "OPEN" and state.get("isDraft") is False and state.get("headRefOid") == head
             and state.get("baseRefName") == profile["default_branch"] and state.get("isMergeQueueEnabled") is True
             and state.get("isInMergeQueue") is False and "autoMergeRequest" in state and state["autoMergeRequest"] is None
             and "reviewDecision" in state and state["reviewDecision"] in (None, "APPROVED")
             and isinstance(state.get("id"), str) and state["id"], "PR queue state or review decision blocks admission.")
-    return state["id"]
+    return state["id"], tip
 
 
 def execute(call, env, profiles):
@@ -214,8 +225,9 @@ def execute(call, env, profiles):
     verify_scope(call, name, profile, env)
     if mode == "verify_installation":
         return {"mode": mode, "repository": f"{OWNER}/{name}", "installation": INSTALLATION_ID}
-    node = preflight(call, name, number, head, profile)
+    node, tip = preflight(call, name, number, head, profile)
     receipt = {"mode": mode, "repository": f"{OWNER}/{name}", "pr": int(number), "head": head,
+               "default_branch_sha": tip,
                "installation": INSTALLATION_ID, "app": APP_SLUG, "operator_confirmation": env.get("ELIGIBILITY_CONFIRMED") == "true"}
     if mode == "preflight":
         return receipt
