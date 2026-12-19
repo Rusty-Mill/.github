@@ -264,6 +264,24 @@ class QueueTests(unittest.TestCase):
                 q.check_history(history, {"GITHUB_RUN_ID": "103", "GITHUB_RUN_NUMBER": "3", "RECONCILED_RUN": run})
         q.check_history(history, {"GITHUB_RUN_ID": "103", "GITHUB_RUN_NUMBER": "3", "RECONCILED_RUN": "102"})
 
+    def test_rerun_success_cannot_hide_unknown_first_attempt(self):
+        env = {"GITHUB_RUN_ID": "103", "GITHUB_RUN_NUMBER": "3"}
+        predecessor = {"id": 102, "run_number": 2, "status": "completed", "conclusion": "success"}
+        rows = [predecessor, {"id": 103, "run_number": 3, "status": "in_progress"}]
+
+        def history(path):
+            return {"total_count": 2, "workflow_runs": rows}
+
+        for attempt in (None, 2, 0, True, "1"):
+            if attempt is not None:
+                predecessor["run_attempt"] = attempt
+            with self.subTest(attempt=attempt), self.assertRaisesRegex(q.Refused, "Reconcile"):
+                q.check_history(history, env)
+        predecessor["run_attempt"] = 2
+        q.check_history(history, dict(env, RECONCILED_RUN="102"))
+        predecessor["run_attempt"] = 1
+        q.check_history(history, env)
+
     def test_delayed_schedule_cannot_skip_newer_failure(self):
         rows = [{"id": 101, "run_number": 1, "status": "completed", "conclusion": "success"},
                 {"id": 103, "run_number": 3, "status": "completed", "conclusion": "failure"},
@@ -295,8 +313,37 @@ class QueueTests(unittest.TestCase):
         for mode, count in (("observe", 0), ("enqueue", 1)):
             f = Fake()
             env = {k: ENV[k] for k in ("INSTALLATION_ID", "APP_SLUG", "TARGET_REPO")}
-            q.scan(f, dict(env, QUEUE_MODE=mode), PROFILES)
+            q.scan(f, dict(env, QUEUE_MODE=mode, GITHUB_SHA=TIP, POLICY_GRANT="github-pr-v1:" + TIP), PROFILES)
             self.assertEqual(f.mutations, count)
+
+    def test_clean_pr_without_current_grant_is_read_only(self):
+        for grant in (None, "", "github-pr-v1:" + BASE, "other:" + TIP):
+            f = Fake()
+            env = {k: ENV[k] for k in ("INSTALLATION_ID", "APP_SLUG", "TARGET_REPO")}
+            env.update(QUEUE_MODE="enqueue", GITHUB_SHA=TIP)
+            if grant is not None:
+                env["POLICY_GRANT"] = grant
+            self.assertEqual(q.scheduled_mode(env), "observe")
+            q.scan(f, env, PROFILES)
+            self.assertEqual(f.mutations, 0)
+
+    def test_hold_added_after_clean_preflight(self):
+        f = Fake()
+        env = {k: ENV[k] for k in ("INSTALLATION_ID", "APP_SLUG", "TARGET_REPO")}
+        reads = 0
+
+        def change(path, *args):
+            nonlocal reads
+            if path == "graphql" and any(q.READ_QUERY in arg for arg in args):
+                reads += 1
+                if reads == 2:
+                    # GitHub reports a hold label even though the earlier REST snapshot is clean.
+                    f.data["state"]["data"]["repository"]["pullRequest"]["labels"]["totalCount"] = 1
+            return f(path, *args)
+
+        q.scan(change, dict(env, QUEUE_MODE="enqueue", GITHUB_SHA=TIP, POLICY_GRANT="github-pr-v1:" + TIP), PROFILES)
+        self.assertEqual(reads, 2)
+        self.assertEqual(f.mutations, 0)
 
     def test_github_holds(self):
         for change in ({"labels": [{"name": "hold"}]}, {"body": "Depends on #42"}, {"title": "[HOLD] fix"}):

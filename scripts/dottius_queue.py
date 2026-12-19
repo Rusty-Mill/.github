@@ -302,9 +302,20 @@ def github_clearance(call, repo, number, head):
     raise Refused("No trusted independent review on this head.")
 
 
-def scan(call, env, profiles):
+def scheduled_mode(env):
     mode = env["QUEUE_MODE"]
     require(mode in {"observe", "enqueue"}, "Queue disabled.")
+    sha = env.get("GITHUB_SHA", "")
+    if (mode == "enqueue" and re.fullmatch(r"[a-f0-9]{40}", sha)
+            and env.get("POLICY_GRANT") == "github-pr-v1:" + sha):
+        return "enqueue"
+    return "observe"
+
+
+def scan(call, env, profiles):
+    mode = scheduled_mode(env)
+    if mode != env["QUEUE_MODE"]:
+        print("No matching GitHub policy grant. Read-only scan.", flush=True)
     name = env["TARGET_REPO"]
     execute(call, dict(env, MODE="verify_installation"), profiles)
     path = f"repos/{OWNER}/{name}/pulls?state=open&sort=created&direction=asc&per_page=100"
@@ -320,6 +331,7 @@ def scan(call, env, profiles):
             print(json.dumps(receipt), flush=True)
             if mode == "enqueue":
                 receipt = execute(call, dict(params, MODE="enqueue"), profiles)
+                receipt["policy_revision"] = env["GITHUB_SHA"]
                 print(json.dumps(receipt), flush=True)
         except Refused as error:
             print(json.dumps({"pr": int(number), "blocked": str(error)}))
@@ -340,7 +352,10 @@ def check_history(call, env):
         prior = [r for r in history if r["run_number"] == number - 1]
         require(len(prior) == 1, "Missing previous schedule.")
         last = prior[0]
-        require(last["status"] == "completed" and (last["conclusion"] == "success" or
+        # The list endpoint can report the latest rerun instead of the original result.
+        attempt = last.get("run_attempt")
+        original_success = type(attempt) is int and attempt == 1 and last.get("conclusion") == "success"
+        require(last["status"] == "completed" and (original_success or
                 str(last["id"]) == env.get("RECONCILED_RUN")),
                 f"Reconcile prior schedule and acknowledge run {last['id']} before resuming.")
 
@@ -377,6 +392,8 @@ def main():
             print("targets=" + json.dumps(sorted(profiles)))
         elif sys.argv[1:] == ["history"]:
             check_history(api, os.environ)
+        elif sys.argv[1:] == ["permissions"]:
+            print("access=" + ("write" if scheduled_mode(os.environ) == "enqueue" else "read"))
         elif sys.argv[1:] == ["scan"]:
             scan(api, os.environ, profiles)
         else:

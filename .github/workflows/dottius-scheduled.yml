@@ -54,7 +54,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Limit access to the approved host revision
+        id: policy
+        env:
+          POLICY_GRANT: ${{ secrets.DOTTIUS_GITHUB_POLICY_GRANT }}
+        run: python3 scripts/dottius_queue.py permissions >> "$GITHUB_OUTPUT"
       - name: Mint token limited to the enrolled target
+        if: steps.policy.outputs.access == 'read' || steps.policy.outputs.access == 'write'
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
         with:
@@ -64,11 +70,12 @@ jobs:
           repositories: ${{ matrix.target }}
           permission-actions: read
           permission-checks: read
-          permission-contents: ${{ vars.DOTTIUS_APP_QUEUE == 'enqueue' && 'write' || 'read' }}
-          permission-pull-requests: ${{ vars.DOTTIUS_APP_QUEUE == 'enqueue' && 'write' || 'read' }}
-          permission-merge-queues: ${{ vars.DOTTIUS_APP_QUEUE == 'enqueue' && 'write' || 'read' }}
+          permission-contents: ${{ steps.policy.outputs.access }}
+          permission-pull-requests: ${{ steps.policy.outputs.access }}
+          permission-merge-queues: ${{ steps.policy.outputs.access }}
       - name: Verify scope and scan open PRs
         env:
+          POLICY_GRANT: ${{ secrets.DOTTIUS_GITHUB_POLICY_GRANT }}
           GH_TOKEN: ${{ steps.app.outputs.token }}
           INSTALLATION_ID: ${{ steps.app.outputs.installation-id }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}

@@ -8,14 +8,24 @@ The existing `dottius-queue.yml` dispatch remains available while `DOTTIUS_ORG_Q
 
 For a separately authorized single enqueue, supply both evidence references, confirm eligibility and obtain approval in the protected environment. Preserve the receipt, reconcile the native entry and check merge-group CI. Never retry an ambiguous result.
 
+## Standing authorization for automatic admission
+
+The owner chose GitHub as the authority for automatic queueing on 2026-12-19. Policy `github-pr-v1` covers all eligible PRs in the registry at one reviewed host revision. The manual canary and a passing review or CI run confer no scheduled authority.
+
+Only after owner authorization for that revision, an environment administrator sets `DOTTIUS_GITHUB_POLICY_GRANT` in the protected `dottius-organization-queue` environment to `github-pr-v1:<full lowercase host commit SHA>`. Use the merged host default-branch SHA. Keep this setting exclusively in the environment and restrict its administration to trusted operators. The workflow trusts GitHub secret administration and cannot identify who set a secret or distinguish a same-name fallback. Do not create repository or organization copies.
+
+Every host revision needs a matching grant, including changes to enrollment or policy. Without a match the scheduler requests read permissions and performs preflight only, even in enqueue mode. No per-PR owner click is required under the grant. To revoke, disable the scheduled workflow, cancel in-flight runs, remove the grant and reconcile any queued entries. Running jobs can retain their original inputs and tokens until stopped.
+
 ## Cutover
 
 1. Stop the previous manual pilot and any competing enqueue writers. Finish or cancel pending jobs, set the old repository variable `DOTTIUS_ORG_QUEUE_ENABLED=false` and leave it false. Review outstanding holds and dependencies in chat and Mill Board and mark affected PRs in GitHub before enabling writes.
 2. Merge this change through protected review and CI. Verify the manual workflow is disabled and only the scheduled workflow can enter the environment. Keep default branch protection, the environment restriction to `add-profile-readme`, the existing environment-only App key and all target rules. Remove the required reviewer on `dottius-organization-queue` only after the legacy route is disabled. Review future host workflow changes as privileged code.
-3. Set the repository variable `DOTTIUS_APP_QUEUE` to `observe` for a read-only scan, then `enqueue` for automatic admission. Missing or other values disable scanning. Check run logs for scope, preflights, queue entry IDs and token cleanup. To pause, disable the workflow and cancel active runs. Disabling future runs does not remove queued entries.
-4. Superseded runs and missing predecessors stop before token creation. A failed, cancelled or skipped preceding schedule blocks the next run. Reconcile actual queue entries and pending holds before setting `DOTTIUS_RECONCILED_RUN` to the latest completed schedule ID. An acknowledgement applies only to that ID. Never rerun a historical job to force admission.
+3. Set the repository variable `DOTTIUS_APP_QUEUE` to `observe` for a read-only scan, then configure the standing grant and set `enqueue` for automatic admission. Missing or other values disable scanning. Check run logs for scope, preflights, queue entry IDs and token cleanup. To pause, disable the workflow and cancel active runs. Disabling future runs does not remove queued entries.
+4. Superseded runs and missing predecessors stop before token creation. Only a completed successful first attempt of the immediate predecessor allows automatic continuation. A later successful rerun, missing attempt, failure, cancellation or skip requires explicit reconciliation. Reconcile actual queue entries and pending holds before setting `DOTTIUS_RECONCILED_RUN` to the latest completed schedule ID. An acknowledgement applies only to that ID. Never rerun a historical job to force admission.
 
 ## GitHub is authoritative
+
+Before granting writes, transfer all existing holds, pending scope decisions and unresolved dependencies to the affected GitHub PRs. From cutover onward, record new restrictions in GitHub first. Anyone awaiting a scope decision must mark the PR draft or apply a hold before it becomes eligible. Keep it blocked until the decision or dependency is resolved. Mill Board and chat are informational for this policy. A restriction recorded only there cannot prevent admission. If the team cannot maintain this rule, leave the grant unset.
 
 * **Hold** a PR by marking it draft, adding a label such as `hold`, or putting `/hold` on its own line in the description or conversation. All labels conservatively block admission. Remove the label or edit away the marker to release it.
 * **Dependencies** use a line such as `Depends on #123` in the PR description or a comment. Keep it until the dependency merges, then remove it. Use a hold for any pending scope decision. External notes, linked issue relationships and unstructured prose are not evaluated. Use a label for urgent holds and check whether the PR has already entered GitHub's queue.
