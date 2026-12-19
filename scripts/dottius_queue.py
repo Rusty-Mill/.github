@@ -1,4 +1,5 @@
 """Scheduled, exact-head GitHub App queue admission."""
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,9 @@ READ_QUERY = """query($name:String!,$number:Int!) {
  repository(owner:"Rusty-Mill",name:$name) {
   defaultBranchRef { name target { oid } }
   pullRequest(number:$number) { id headRefOid state isDraft baseRefName
+   queueHistory: timelineItems(first:1, itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+    pageCount nodes { __typename } pageInfo { hasNextPage hasPreviousPage }
+   }
    labels(first:1) { totalCount }
    reviewThreads(first:100) { pageInfo { hasNextPage } nodes { isResolved } }
    isMergeQueueEnabled isInMergeQueue reviewDecision autoMergeRequest { enabledAt } }
@@ -209,6 +213,12 @@ def preflight(call, name, number, head, profile):
             and state.get("isInMergeQueue") is False and "autoMergeRequest" in state and state["autoMergeRequest"] is None
             and "reviewDecision" in state and state["reviewDecision"] in (None, "APPROVED")
             and isinstance(state.get("id"), str) and state["id"], "PR queue state or review decision blocks admission.")
+    # Only a complete, empty filtered connection permits admission.
+    history = state.get("queueHistory")
+    require(isinstance(history, dict) and type(history.get("pageCount")) is int
+            and history["pageCount"] == 0 and history.get("nodes") == []
+            and history.get("pageInfo") == {"hasNextPage": False, "hasPreviousPage": False},
+            "Previous queue activity or incomplete queue history.")
     threads = state["reviewThreads"]
     require(state["labels"]["totalCount"] == 0 and threads["pageInfo"]["hasNextPage"] is False
             and all(t["isResolved"] is True for t in threads["nodes"]), "Labels or open review threads.")
@@ -255,9 +265,6 @@ def github_clearance(call, repo, number, head):
         require(isinstance(rows, list) and len(rows) < 100, "Missing or truncated PR evidence.")
         return rows
 
-    history = records(issue + "/timeline")
-    require(not any(row["event"] in {"removed_from_merge_queue", "added_to_merge_queue"}
-                    for row in history), "Previous queue activity requires reconciliation.")
     reviews = records(pr + "/reviews")
     require(not any(r["state"] == "CHANGES_REQUESTED" for r in reviews), "Changes requested.")
     comments = records(issue + "/comments")
@@ -319,17 +326,43 @@ def scan(call, env, profiles):
 
 
 def check_history(call, env):
-    runs = call("repos/Rusty-Mill/.github/actions/workflows/dottius-queue.yml/runs?event=schedule&per_page=100")
+    runs = call("repos/Rusty-Mill/.github/actions/workflows/dottius-scheduled.yml/runs?event=schedule&per_page=100")
     current = int(env["GITHUB_RUN_ID"])
     history = runs["workflow_runs"]
-    require(any(r["id"] == current for r in history), "Schedule history unavailable.")
-    prior = [r for r in history if r["id"] < current]
-    require(prior or runs["total_count"] == 1, "Missing previous schedule.")
-    if prior:
-        last = max(prior, key=lambda r: r["id"])
+    number = int(env["GITHUB_RUN_NUMBER"])
+    require(number > 0 and isinstance(history, list) and len(history) == min(100, runs["total_count"])
+            and len({r["id"] for r in history}) == len(history)
+            and len({r["run_number"] for r in history}) == len(history)
+            and all(r["id"] <= current and r["run_number"] <= number for r in history)
+            and any(r["id"] == current and r["run_number"] == number and r["status"] == "in_progress"
+                    for r in history), "Superseded schedule or incomplete history.")
+    if number > 1:
+        prior = [r for r in history if r["run_number"] == number - 1]
+        require(len(prior) == 1, "Missing previous schedule.")
+        last = prior[0]
         require(last["status"] == "completed" and (last["conclusion"] == "success" or
                 str(last["id"]) == env.get("RECONCILED_RUN")),
                 f"Reconcile prior schedule and acknowledge run {last['id']} before resuming.")
+
+
+def manual(call, env, profiles, command):
+    _, mode, _, _, _ = read_inputs(env, profiles)
+    confirmed = env.get("ELIGIBILITY_CONFIRMED")
+    refs = [env.get(k, "") for k in ("REVIEW_EVIDENCE", "AUTHORIZATION_EVIDENCE")]
+    if mode == "enqueue":
+        require(confirmed == "true" and all(0 < len(r) <= 512 and r.isprintable() and r.strip() == r for r in refs),
+                "Operator confirmation and both evidence references required.")
+    else:
+        require(confirmed == "false" and not any(refs), "Read-only mode accepts no authorization inputs.")
+    if command == "validate":
+        return
+    require(command == "execute", "Invalid manual command.")
+    receipt = execute(call, env, profiles)
+    receipt["operator_confirmation"] = confirmed == "true"
+    if mode == "enqueue":
+        for key, ref in zip(("review", "authorization"), refs):
+            receipt[key + "_reference_sha256"] = hashlib.sha256(ref.encode()).hexdigest()
+    print(json.dumps(receipt, sort_keys=True))
 
 
 def main():
@@ -338,7 +371,9 @@ def main():
         require(bool(profiles), "Empty registry.")
         for name in profiles:
             read_inputs({"TARGET_REPO": name, "MODE": "verify_installation"}, profiles)
-        if sys.argv[1:] == ["registry"]:
+        if sys.argv[1:] in (["validate"], ["execute"]):
+            manual(api, os.environ, profiles, sys.argv[1])
+        elif sys.argv[1:] == ["registry"]:
             print("targets=" + json.dumps(sorted(profiles)))
         elif sys.argv[1:] == ["history"]:
             check_history(api, os.environ)

@@ -2,12 +2,18 @@
 
 GitHub Actions scans the enrolled repositories every ten minutes on the protected default branch. Scheduling can be delayed. No interactive account, workflow_dispatch, external dispatcher, or Actions write grant is needed. The App is the queue writer. The host token only reads the host checkout and schedule history. No target code runs.
 
+## Manual canary
+
+The existing `dottius-queue.yml` dispatch remains available while `DOTTIUS_ORG_QUEUE_ENABLED=true` and `DOTTIUS_APP_QUEUE` is unset. Keep environment approval enabled for the canary. Both paths use the same eligibility checks. Select one enrolled repository and run preflight with its PR number and full reviewed SHA. Leave evidence blank and confirmation off. Installation verification also leaves the PR and SHA blank.
+
+For a separately authorized single enqueue, supply both evidence references, confirm eligibility and obtain approval in the protected environment. Preserve the receipt, reconcile the native entry and check merge-group CI. Never retry an ambiguous result.
+
 ## Cutover
 
 1. Stop the previous manual pilot and any competing enqueue writers. Finish or cancel pending jobs, set the old repository variable `DOTTIUS_ORG_QUEUE_ENABLED=false` and leave it false. Review outstanding holds and dependencies in chat and Mill Board and mark affected PRs in GitHub before enabling writes.
-2. Merge this change through protected review and CI. Verify that the only workflow referencing the environment is the scheduled workflow. Keep default branch protection, the environment restriction to `add-profile-readme`, the existing environment-only App key and all target rules. Remove the required reviewer on `dottius-organization-queue` only after the legacy route is disabled. Review future host workflow changes as privileged code.
+2. Merge this change through protected review and CI. Verify the manual workflow is disabled and only the scheduled workflow can enter the environment. Keep default branch protection, the environment restriction to `add-profile-readme`, the existing environment-only App key and all target rules. Remove the required reviewer on `dottius-organization-queue` only after the legacy route is disabled. Review future host workflow changes as privileged code.
 3. Set the repository variable `DOTTIUS_APP_QUEUE` to `observe` for a read-only scan, then `enqueue` for automatic admission. Missing or other values disable scanning. Check run logs for scope, preflights, queue entry IDs and token cleanup. To pause, disable the workflow and cancel active runs. Disabling future runs does not remove queued entries.
-4. A failed, cancelled or skipped preceding schedule blocks the next run. Reconcile actual queue entries and pending holds before setting `DOTTIUS_RECONCILED_RUN` to the latest completed schedule ID. An acknowledgement applies only to that ID. Never rerun a historical job to force admission.
+4. Superseded runs and missing predecessors stop before token creation. A failed, cancelled or skipped preceding schedule blocks the next run. Reconcile actual queue entries and pending holds before setting `DOTTIUS_RECONCILED_RUN` to the latest completed schedule ID. An acknowledgement applies only to that ID. Never rerun a historical job to force admission.
 
 ## GitHub is authoritative
 
@@ -15,7 +21,7 @@ GitHub Actions scans the enrolled repositories every ten minutes on the protecte
 * **Dependencies** use a line such as `Depends on #123` in the PR description or a comment. Keep it until the dependency merges, then remove it. Use a hold for any pending scope decision. External notes, linked issue relationships and unstructured prose are not evaluated. Use a label for urgent holds and check whether the PR has already entered GitHub's queue.
 * Independent review requires a clean, completed full-SHA Codex summary from the pinned bot and App, or an exact-head independent member, owner or collaborator approval. A stale or adverse Codex summary, requested changes, unresolved threads or prior queue activity blocks automatic submission. Short SHA comments alone are insufficient.
 * Every candidate gets a preflight and a fresh check before submission. GitHub enforces the expected head atomically. Labels, reviews, holds and the base can change after the last read. Native merge-group CI remains mandatory. The queue entry ID proves admission only.
-* Each scan supports fewer than 100 open PRs per repository and fewer than 100 timeline items, reviews and comments per PR. Over-limit evidence fails closed. Reconcile previous queue activity separately. Do not infer a merge from the scan result.
+* Each scan supports fewer than 100 open PRs per repository and fewer than 100 reviews and 100 comments per PR. Only an explicitly empty, complete GraphQL timeline filtered to queue additions and removals permits admission. Over-limit evidence fails closed. Reconcile previous queue activity separately. Do not infer a merge from the scan result.
 
 ## Enrollment
 

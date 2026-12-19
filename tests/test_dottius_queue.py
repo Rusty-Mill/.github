@@ -32,7 +32,7 @@ class Fake:
             "repo": {"full_name": FULL, "id": 10, "owner": {"id": q.OWNER_ID},
                      "default_branch": "trunk", "archived": False, "disabled": False},
             "branch": {"name": "trunk", "commit": {"sha": TIP}},
-            "timeline": [], "comments": [],
+            "comments": [],
             "reviews": [{"state": "APPROVED", "commit_id": HEAD, "id": 9, "user": {"type": "User", "id": 2},
                          "author_association": "MEMBER", "body": ""}],
             "pr": {"title": "Change", "number": 42, "body": "", "labels": [], "user": {"id": 1}, "state": "open", "draft": False, "mergeable_state": "clean",
@@ -55,7 +55,9 @@ class Fake:
                       "head_sha": HEAD, "status": "completed", "conclusion": "success"}]},
             "state": {"data": {"repository": {
                 "defaultBranchRef": {"name": "trunk", "target": {"oid": TIP}},
-                "pullRequest": {"id": "PR_42", "labels": {"totalCount": 0},
+                "pullRequest": {"id": "PR_42",
+                                "queueHistory": {"pageCount": 0, "nodes": [],
+                                                 "pageInfo": {"hasPreviousPage": False, "hasNextPage": False}}, "labels": {"totalCount": 0},
                                 "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}, "headRefOid": HEAD,
                                 "state": "OPEN", "isDraft": False, "baseRefName": "trunk", "isMergeQueueEnabled": True,
                                 "isInMergeQueue": False, "reviewDecision": None, "autoMergeRequest": None}}}},
@@ -70,7 +72,7 @@ class Fake:
             key = "repo"
         elif path.startswith(f"repos/{FULL}/pulls?"):
             return [self.data["pr"]]
-        elif path.startswith(f"repos/{FULL}/issues/42/") or path.startswith(f"repos/{FULL}/pulls/42/"):
+        elif path in (f"repos/{FULL}/issues/42/comments?per_page=100", f"repos/{FULL}/pulls/42/reviews?per_page=100"):
             key = path.split("?")[0].split("/")[-1]
         elif path == f"repos/{FULL}/pulls/42":
             key = "pr"
@@ -255,12 +257,39 @@ class QueueTests(unittest.TestCase):
 
     def test_scheduled_failure_stops_following_run(self):
         def history(path):
-            return {"total_count": 2, "workflow_runs": [{"id": 103},
-                    {"id": 102, "status": "completed", "conclusion": "failure"}]}
+            return {"total_count": 2, "workflow_runs": [{"id": 103, "run_number": 3, "status": "in_progress"},
+                    {"id": 102, "run_number": 2, "status": "completed", "conclusion": "failure"}]}
         for run in ("", "101"):
             with self.assertRaises(q.Refused):
-                q.check_history(history, {"GITHUB_RUN_ID": "103", "RECONCILED_RUN": run})
-        q.check_history(history, {"GITHUB_RUN_ID": "103", "RECONCILED_RUN": "102"})
+                q.check_history(history, {"GITHUB_RUN_ID": "103", "GITHUB_RUN_NUMBER": "3", "RECONCILED_RUN": run})
+        q.check_history(history, {"GITHUB_RUN_ID": "103", "GITHUB_RUN_NUMBER": "3", "RECONCILED_RUN": "102"})
+
+    def test_delayed_schedule_cannot_skip_newer_failure(self):
+        rows = [{"id": 101, "run_number": 1, "status": "completed", "conclusion": "success"},
+                {"id": 103, "run_number": 3, "status": "completed", "conclusion": "failure"},
+                {"id": 102, "run_number": 2, "status": "in_progress"}]
+        for ack in ("", "101", "103"):
+            with self.assertRaisesRegex(q.Refused, "Superseded"):
+                q.check_history(lambda _: {"total_count": 3, "workflow_runs": rows},
+                                {"GITHUB_RUN_ID": "102", "GITHUB_RUN_NUMBER": "2", "RECONCILED_RUN": ack})
+
+    def test_missing_predecessor(self):
+        rows = [{"id": 103, "run_number": 3, "status": "in_progress"},
+                {"id": 101, "run_number": 1, "status": "completed", "conclusion": "success"}]
+        with self.assertRaisesRegex(q.Refused, "Missing previous"):
+            q.check_history(lambda _: {"total_count": 2, "workflow_runs": rows},
+                            {"GITHUB_RUN_ID": "103", "GITHUB_RUN_NUMBER": "3"})
+
+    def test_manual_canary(self):
+        f = Fake()
+        env = dict(ENV, ELIGIBILITY_CONFIRMED="true", REVIEW_EVIDENCE="review", AUTHORIZATION_EVIDENCE="decision")
+        for key in ("ELIGIBILITY_CONFIRMED", "REVIEW_EVIDENCE", "AUTHORIZATION_EVIDENCE"):
+            with self.assertRaises(q.Refused):
+                q.manual(f, dict(env, **{key: ""}), PROFILES, "execute")
+        q.manual(f, env, PROFILES, "validate")
+        self.assertEqual(f.calls, [])
+        q.manual(f, env, PROFILES, "execute")
+        self.assertEqual(f.mutations, 1)
 
     def test_automatic_scan(self):
         for mode, count in (("observe", 0), ("enqueue", 1)):
@@ -277,15 +306,44 @@ class QueueTests(unittest.TestCase):
                 q.execute(f, ENV, PROFILES)
             self.assertEqual(f.mutations, 0)
 
+    def test_graphql_history_query(self):
+        for token in ("queueHistory: timelineItems", "ADDED_TO_MERGE_QUEUE_EVENT",
+                      "REMOVED_FROM_MERGE_QUEUE_EVENT", "pageCount", "hasPreviousPage"):
+            self.assertIn(token, q.READ_QUERY)
+
+    def test_manual_preflight_cannot_write(self):
+        f = Fake()
+        env = dict(ENV, MODE="preflight", ELIGIBILITY_CONFIRMED="false")
+        q.manual(f, env, PROFILES, "execute")
+        self.assertEqual(f.mutations, 0)
+        with self.assertRaises(q.Refused):
+            q.manual(f, dict(env, ELIGIBILITY_CONFIRMED="true"), PROFILES, "validate")
+
+    def test_history_must_be_complete(self):
+        for item in (None, {}, {"pageCount": 1}, {"nodes": [None]}, {"pageInfo": None},
+                     {"pageInfo": {"hasPreviousPage": False, "hasNextPage": True}}):
+            f = Fake()
+            pr = f.data["state"]["data"]["repository"]["pullRequest"]
+            if item is None:
+                del pr["queueHistory"]
+            elif not item:
+                pr["queueHistory"] = item
+            else:
+                pr["queueHistory"].update(item)
+            with self.assertRaisesRegex(q.Refused, "queue history"):
+                q.execute(f, ENV, PROFILES)
+            self.assertEqual(f.mutations, 0)
+
     def test_no_requeue_or_unresolved_thread(self):
-        for field in ("removed_from_merge_queue", "added_to_merge_queue", "thread", "comment"):
+        for field in ("RemovedFromMergeQueueEvent", "AddedToMergeQueueEvent", "thread", "comment"):
             f = Fake()
             if field == "thread":
                 f.data["state"]["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"] = [{"isResolved": False}]
             elif field == "comment":
                 f.data["comments"] = [{"body": "/hold"}]
             else:
-                f.data["timeline"] = [{"event": field}]
+                history = f.data["state"]["data"]["repository"]["pullRequest"]["queueHistory"]
+                history.update(pageCount=1, nodes=[{"__typename": field}])
             with self.assertRaises(q.Refused):
                 q.execute(f, ENV, PROFILES)
             self.assertEqual(f.mutations, 0)
