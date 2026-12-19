@@ -1,65 +1,59 @@
 name: Dottius organization queue
-
-# Enable only after the host default branch and environment are protected.
-# No repository code from the selected target is checked out or executed.
 on:
-  workflow_dispatch:
-    inputs:
-      repository:
-        description: Enrolled repository short name under Rusty-Mill
-        required: true
-        type: string
-      mode:
-        description: Read-only by default; enqueue requires protected owner approval
-        type: choice
-        default: preflight
-        options: [preflight, verify_installation, enqueue]
-      pr_number:
-        description: PR number (blank for installation verification)
-        type: string
-      reviewed_head:
-        description: Full independently reviewed SHA (blank for installation verification)
-        type: string
-      review_evidence:
-        description: Exact-head review evidence reference (no secrets)
-        type: string
-      authorization_evidence:
-        description: Owner authorization reference (no secrets)
-        type: string
-      eligibility_confirmed:
-        description: Operator verified current review, authorization, holds and dependencies
-        type: boolean
-        default: false
-
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
 permissions: {}
 concurrency:
   group: dottius-organization-queue
   cancel-in-progress: false
 
 jobs:
+  registry:
+    if: >-
+      github.repository == 'Rusty-Mill/.github' &&
+      github.event_name == 'schedule' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/add-profile-readme' &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.DOTTIUS_ORG_QUEUE_ENABLED != 'true' &&
+      (vars.DOTTIUS_APP_QUEUE == 'observe' || vars.DOTTIUS_APP_QUEUE == 'enqueue')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Stop after an interrupted or failed schedule until reconciled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECONCILED_RUN: ${{ vars.DOTTIUS_RECONCILED_RUN }}
+        run: python3 scripts/dottius_queue.py history
+      - id: targets
+        run: |
+          python3 scripts/dottius_queue.py registry >> "$GITHUB_OUTPUT"
+
   queue:
-    if: github.repository == 'Rusty-Mill/.github' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && github.event_name == 'workflow_dispatch' && vars.DOTTIUS_ORG_QUEUE_ENABLED == 'true'
+    needs: registry
+    if: github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.registry.outputs.targets) }}
     environment: dottius-organization-queue
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     env:
-      TARGET_REPO: ${{ inputs.repository }}
-      MODE: ${{ inputs.mode }}
-      PR_NUMBER: ${{ inputs.pr_number }}
-      REVIEWED_HEAD: ${{ inputs.reviewed_head }}
-      REVIEW_EVIDENCE: ${{ inputs.review_evidence }}
-      AUTHORIZATION_EVIDENCE: ${{ inputs.authorization_evidence }}
-      ELIGIBILITY_CONFIRMED: ${{ inputs.eligibility_confirmed }}
+      TARGET_REPO: ${{ matrix.target }}
+      QUEUE_MODE: ${{ vars.DOTTIUS_APP_QUEUE }}
     steps:
-      - name: Checkout trusted host revision only
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Validate inputs and enrolled repository before minting
-        run: python3 scripts/dottius_queue.py validate
       - name: Mint token limited to the enrolled target
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
@@ -67,15 +61,15 @@ jobs:
           app-id: '5980572'
           private-key: ${{ secrets.DOTTIUS_QUEUE_PILOT_PRIVATE_KEY }}
           owner: Rusty-Mill
-          repositories: ${{ inputs.repository }}
+          repositories: ${{ matrix.target }}
           permission-actions: read
           permission-checks: read
-          permission-contents: ${{ inputs.mode == 'enqueue' && 'write' || 'read' }}
-          permission-pull-requests: ${{ inputs.mode == 'enqueue' && 'write' || 'read' }}
-          permission-merge-queues: ${{ inputs.mode == 'enqueue' && 'write' || 'read' }}
-      - name: Verify scope and execute the requested mode
+          permission-contents: ${{ vars.DOTTIUS_APP_QUEUE == 'enqueue' && 'write' || 'read' }}
+          permission-pull-requests: ${{ vars.DOTTIUS_APP_QUEUE == 'enqueue' && 'write' || 'read' }}
+          permission-merge-queues: ${{ vars.DOTTIUS_APP_QUEUE == 'enqueue' && 'write' || 'read' }}
+      - name: Verify scope and scan open PRs
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           INSTALLATION_ID: ${{ steps.app.outputs.installation-id }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
-        run: python3 scripts/dottius_queue.py execute
+        run: python3 scripts/dottius_queue.py scan

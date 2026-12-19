@@ -1,4 +1,5 @@
 import copy
+import json
 import importlib.util
 import unittest
 from pathlib import Path
@@ -19,7 +20,6 @@ PROFILES = {NAME: PROFILE}
 RULES = [{"type": "merge_queue", "parameters": {"merge_method": "MERGE"}},
          {"type": "required_status_checks", "parameters": {"required_status_checks": PROFILE["required_checks"]}}]
 ENV = {"TARGET_REPO": NAME, "MODE": "enqueue", "PR_NUMBER": "42", "REVIEWED_HEAD": HEAD,
-       "REVIEW_EVIDENCE": "review ref", "AUTHORIZATION_EVIDENCE": "owner ref", "ELIGIBILITY_CONFIRMED": "true",
        "INSTALLATION_ID": q.INSTALLATION_ID, "APP_SLUG": q.APP_SLUG}
 
 
@@ -32,7 +32,10 @@ class Fake:
             "repo": {"full_name": FULL, "id": 10, "owner": {"id": q.OWNER_ID},
                      "default_branch": "trunk", "archived": False, "disabled": False},
             "branch": {"name": "trunk", "commit": {"sha": TIP}},
-            "pr": {"state": "open", "draft": False, "mergeable_state": "clean",
+            "timeline": [], "comments": [],
+            "reviews": [{"state": "APPROVED", "commit_id": HEAD, "id": 9, "user": {"type": "User", "id": 2},
+                         "author_association": "MEMBER", "body": ""}],
+            "pr": {"title": "Change", "number": 42, "body": "", "labels": [], "user": {"id": 1}, "state": "open", "draft": False, "mergeable_state": "clean",
                    "head": {"sha": HEAD, "repo": {"full_name": FULL}},
                    "base": {"sha": BASE, "ref": "trunk", "repo": {"id": 10}}},
             "rules": {"enforcement": "active", "target": "branch",
@@ -52,7 +55,8 @@ class Fake:
                       "head_sha": HEAD, "status": "completed", "conclusion": "success"}]},
             "state": {"data": {"repository": {
                 "defaultBranchRef": {"name": "trunk", "target": {"oid": TIP}},
-                "pullRequest": {"id": "PR_42", "headRefOid": HEAD,
+                "pullRequest": {"id": "PR_42", "labels": {"totalCount": 0},
+                                "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}, "headRefOid": HEAD,
                                 "state": "OPEN", "isDraft": False, "baseRefName": "trunk", "isMergeQueueEnabled": True,
                                 "isInMergeQueue": False, "reviewDecision": None, "autoMergeRequest": None}}}},
             "mutation": {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "ENTRY"}}}}
@@ -64,6 +68,10 @@ class Fake:
             key = "scope"
         elif path == f"repos/{FULL}":
             key = "repo"
+        elif path.startswith(f"repos/{FULL}/pulls?"):
+            return [self.data["pr"]]
+        elif path.startswith(f"repos/{FULL}/issues/42/") or path.startswith(f"repos/{FULL}/pulls/42/"):
+            key = path.split("?")[0].split("/")[-1]
         elif path == f"repos/{FULL}/pulls/42":
             key = "pr"
         elif path == f"repos/{FULL}/branches/trunk":
@@ -194,15 +202,13 @@ class QueueTests(unittest.TestCase):
 
     def test_verify_only(self):
         f = Fake()
-        env = dict(ENV, MODE="verify_installation", PR_NUMBER="", REVIEWED_HEAD="", REVIEW_EVIDENCE="",
-                   AUTHORIZATION_EVIDENCE="", ELIGIBILITY_CONFIRMED="false")
+        env = dict(ENV, MODE="verify_installation", PR_NUMBER="", REVIEWED_HEAD="")
         self.assertEqual(q.execute(f, env, PROFILES)["mode"], "verify_installation")
         self.assertEqual(len(f.calls), 2)
 
     def test_invalid_inputs(self):
         for changes in ({"TARGET_REPO": "Other/example"}, {"TARGET_REPO": "missing"}, {"REVIEWED_HEAD": "bad"},
-                        {"MODE": "verify_installation"}, {"ELIGIBILITY_CONFIRMED": "false"},
-                        {"REVIEW_EVIDENCE": ""}, {"AUTHORIZATION_EVIDENCE": ""}):
+                        {"MODE": "verify_installation"}, {"MODE": "force"}, {"PR_NUMBER": "0"}):
             with self.subTest(changes=changes):
                 f = Fake()
                 with self.assertRaises(q.Refused):
@@ -241,9 +247,74 @@ class QueueTests(unittest.TestCase):
     def test_unknown_acknowledgement_never_retries(self):
         f = Fake()
         f.data["mutation"] = {"errors": [{"message": "lost"}]}
-        with self.assertRaisesRegex(q.Refused, "Do not retry"):
+        with self.assertRaisesRegex(q.UnknownAdmission, "Do not retry"):
             q.execute(f, ENV, PROFILES)
         self.assertEqual(f.mutations, 1)
+
+
+
+    def test_scheduled_failure_stops_following_run(self):
+        def history(path):
+            return {"total_count": 2, "workflow_runs": [{"id": 103},
+                    {"id": 102, "status": "completed", "conclusion": "failure"}]}
+        for run in ("", "101"):
+            with self.assertRaises(q.Refused):
+                q.check_history(history, {"GITHUB_RUN_ID": "103", "RECONCILED_RUN": run})
+        q.check_history(history, {"GITHUB_RUN_ID": "103", "RECONCILED_RUN": "102"})
+
+    def test_automatic_scan(self):
+        for mode, count in (("observe", 0), ("enqueue", 1)):
+            f = Fake()
+            env = {k: ENV[k] for k in ("INSTALLATION_ID", "APP_SLUG", "TARGET_REPO")}
+            q.scan(f, dict(env, QUEUE_MODE=mode), PROFILES)
+            self.assertEqual(f.mutations, count)
+
+    def test_github_holds(self):
+        for change in ({"labels": [{"name": "hold"}]}, {"body": "Depends on #42"}, {"title": "[HOLD] fix"}):
+            f = Fake()
+            f.data["pr"].update(change)
+            with self.assertRaises(q.Refused):
+                q.execute(f, ENV, PROFILES)
+            self.assertEqual(f.mutations, 0)
+
+    def test_no_requeue_or_unresolved_thread(self):
+        for field in ("removed_from_merge_queue", "added_to_merge_queue", "thread", "comment"):
+            f = Fake()
+            if field == "thread":
+                f.data["state"]["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"] = [{"isResolved": False}]
+            elif field == "comment":
+                f.data["comments"] = [{"body": "/hold"}]
+            else:
+                f.data["timeline"] = [{"event": field}]
+            with self.assertRaises(q.Refused):
+                q.execute(f, ENV, PROFILES)
+            self.assertEqual(f.mutations, 0)
+
+    def test_untrusted_review(self):
+        for change in ({"user": {"id": 1}}, {"state": "DISMISSED"}, {"state": "CHANGES_REQUESTED"},
+                       {"commit_id": BASE}, {"author_association": "NONE"}):
+            f = Fake()
+            f.data["reviews"][0].update(change)
+            with self.assertRaises(q.Refused):
+                q.execute(f, ENV, PROFILES)
+            self.assertEqual(f.mutations, 0)
+
+    def test_codex(self):
+        for case in ("ok", "spoof", "stale", "findings", "wrong_app"):
+            f = Fake()
+            f.data["reviews"] = []
+            state = {"code_review": {"commit_sha": BASE if case == "stale" else HEAD, "status": "completed",
+                                    "has_any_findings": case == "findings", "has_unresolved_findings": False},
+                     "security_review": {"status": None}}
+            f.data["comments"] = [{"user": {"id": 0 if case == "spoof" else 199175422}, "id": 1,
+                                   "performed_via_github_app": {"id": 0 if case == "wrong_app" else 1144995},
+                                   "body": q.SUMMARY + json.dumps(state) + " -->"}]
+            if case == "ok":
+                self.assertEqual(q.execute(f, ENV, PROFILES)["review"], {"codex_comment": 1})
+            else:
+                with self.assertRaises(q.Refused):
+                    q.execute(f, ENV, PROFILES)
+                self.assertEqual(f.mutations, 0)
 
 
 if __name__ == "__main__":
