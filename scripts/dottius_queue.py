@@ -36,6 +36,15 @@ class Refused(Exception):
     pass
 
 
+class EvidenceUnavailable(Refused):
+    """A scan could not collect evidence needed to evaluate a PR."""
+
+
+def require_evidence(condition, message):
+    if not condition:
+        raise EvidenceUnavailable(message)
+
+
 def require(condition, message):
     if not condition:
         raise Refused(message)
@@ -73,7 +82,7 @@ def read_inputs(env, profiles):
 def api(path, *fields):
     # Never log API response bodies or subprocess stderr: both may contain untrusted data.
     result = subprocess.run(["gh", "api", path, *fields], capture_output=True, text=True, timeout=45)
-    require(result.returncode == 0, "GitHub API request failed; inspect before attempting any new dispatch.")
+    require_evidence(result.returncode == 0, "GitHub API request failed; inspect before attempting any new dispatch.")
     return json.loads(result.stdout)
 
 
@@ -110,7 +119,7 @@ def verify_workflow(call, repo, pr, number, head, pin, check, tip):
     for page in range(1, 11):
         batch = call(f"{run_path}/attempts/{attempt}/jobs?per_page=100&page={page}")
         jobs = batch.get("jobs")
-        require(isinstance(jobs, list), "Missing job list.")
+        require_evidence(isinstance(jobs, list), "Missing job list.")
         job = next((item for item in jobs if item.get("id") == job_id), None)
         if job or len(jobs) < 100:
             break
@@ -152,6 +161,8 @@ def preflight(call, name, number, head, profile):
     full = f"{OWNER}/{name}"
     repo = f"repos/{full}"
     pr = call(f"{repo}/pulls/{number}")
+    require_evidence({"state", "draft", "mergeable_state", "head", "base"} <= pr.keys(),
+                     "Missing PR details.")
     require(pr.get("state") == "open" and pr.get("draft") is False and pr.get("mergeable_state") == "clean"
             and pr.get("head", {}).get("sha") == head
             and (pr.get("head", {}).get("repo") or {}).get("full_name") == full
@@ -180,7 +191,7 @@ def preflight(call, name, number, head, profile):
     tip = live["commit"].get("sha")
     require(isinstance(tip, str) and re.fullmatch(r"[0-9a-f]{40}", tip), "Invalid default branch SHA.")
     effective = call(f"{repo}/rules/branches/{branch}?per_page=100")
-    require(isinstance(effective, list) and len(effective) < 100, "Effective branch rules incomplete.")
+    require_evidence(isinstance(effective, list) and len(effective) < 100, "Effective branch rules incomplete.")
     require(any(r.get("ruleset_id") == profile["ruleset_id"] and r.get("type") == "merge_queue"
                 and r.get("parameters", {}).get("merge_method") == "MERGE" for r in effective),
             "Pinned queue rule does not apply to the target branch.")
@@ -202,12 +213,17 @@ def preflight(call, name, number, head, profile):
         verify_workflow(call, repo, pr, number, head, pin, check, tip)
     review = github_clearance(call, repo, number, head)
     result = call("graphql", "-f", f"name={name}", "-F", f"number={number}", "-f", f"query={READ_QUERY}")
-    require(not result.get("errors"), "PR queue state unavailable.")
+    require_evidence(not result.get("errors"), "PR queue state unavailable.")
     repository = (result.get("data") or {}).get("repository") or {}
     current = repository.get("defaultBranchRef") or {}
+    require_evidence(current.get("name") and (current.get("target") or {}).get("oid")
+                     and repository.get("pullRequest"), "Missing GraphQL branch or PR evidence.")
     require(current.get("name") == profile["default_branch"] and (current.get("target") or {}).get("oid") == tip,
             "Default branch changed or unavailable during verification.")
     state = repository.get("pullRequest") or {}
+    require_evidence({"state", "isDraft", "headRefOid", "baseRefName", "isMergeQueueEnabled",
+                      "isInMergeQueue", "autoMergeRequest", "reviewDecision", "id"} <= state.keys(),
+                     "Missing PR queue state.")
     require(state.get("state") == "OPEN" and state.get("isDraft") is False and state.get("headRefOid") == head
             and state.get("baseRefName") == profile["default_branch"] and state.get("isMergeQueueEnabled") is True
             and state.get("isInMergeQueue") is False and "autoMergeRequest" in state and state["autoMergeRequest"] is None
@@ -215,8 +231,10 @@ def preflight(call, name, number, head, profile):
             and isinstance(state.get("id"), str) and state["id"], "PR queue state or review decision blocks admission.")
     # Only a complete, empty filtered connection permits admission.
     history = state.get("queueHistory")
-    require(isinstance(history, dict) and type(history.get("pageCount")) is int
-            and history["pageCount"] == 0 and history.get("nodes") == []
+    require_evidence(isinstance(history, dict) and isinstance(history.get("nodes"), list)
+                     and isinstance(history.get("pageInfo"), dict)
+                     and type(history.get("pageCount")) is int, "Missing queue history.")
+    require(history["pageCount"] == 0 and history.get("nodes") == []
             and history.get("pageInfo") == {"hasNextPage": False, "hasPreviousPage": False},
             "Previous queue activity or incomplete queue history.")
     threads = state["reviewThreads"]
@@ -262,7 +280,7 @@ def github_clearance(call, repo, number, head):
 
     def records(path):
         rows = call(path + "?per_page=100")
-        require(isinstance(rows, list) and len(rows) < 100, "Missing or truncated PR evidence.")
+        require_evidence(isinstance(rows, list) and len(rows) < 100, "Missing or truncated PR evidence.")
         return rows
 
     reviews = records(pr + "/reviews")
@@ -313,6 +331,9 @@ def scheduled_mode(env):
 
 
 def scan(call, env, profiles):
+    event_scan = env.get("GITHUB_EVENT_NAME") == "repository_dispatch"
+    if event_scan:
+        require(env["QUEUE_MODE"] == "observe", "Event scans are read-only.")
     mode = scheduled_mode(env)
     if mode != env["QUEUE_MODE"]:
         print("No matching GitHub policy grant. Read-only scan.", flush=True)
@@ -334,6 +355,9 @@ def scan(call, env, profiles):
                 receipt["policy_revision"] = env["GITHUB_SHA"]
                 print(json.dumps(receipt), flush=True)
         except Refused as error:
+            # A successful event run releases durable work. An API failure must preserve it.
+            if event_scan and isinstance(error, EvidenceUnavailable):
+                raise
             print(json.dumps({"pr": int(number), "blocked": str(error)}))
 
 

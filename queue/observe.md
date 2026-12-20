@@ -25,3 +25,9 @@ future event scans. Reconcile outstanding claims before rotating pins.
 Before any live test, verify host protections, credential isolation, App
 installation scope, and the verifier's run and job field contract. Test with
 synthetic requests offline using python3 -W error -m unittest discover -s tests -v.
+
+An event scan fails if a GitHub request fails, GraphQL returns errors, or
+required PR evidence is truncated. Cleanup still runs. The verifier must
+leave the claim pending for reconciliation. A valid decision to block a PR
+because of a hold or failed CI is a completed evaluation. Scheduled scans
+retain their existing per-PR refusal behavior.
