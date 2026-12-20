@@ -1,0 +1,7 @@
+# Keep outside the checkout. Obtain values from trusted GitHub settings.
+# The bot user ID is distinct from the App and installation IDs.
+QUEUE_MODE=observe
+MANUAL=false
+BOT_ID=
+WORKFLOW_ID=
+HOST_REVISION=

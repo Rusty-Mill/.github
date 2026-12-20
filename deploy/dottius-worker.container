@@ -1,0 +1,25 @@
+[Unit]
+Description=Hive Dottius private observation worker
+After=dottius-receiver.service
+Requires=dottius-receiver.service
+
+[Container]
+Pod=dottius-observe.pod
+StartWithPod=false
+Image=@@REVIEWED_IMAGE@@
+Pull=never
+User=10002
+Group=10000
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+EnvironmentFile=%h/.config/dottius-observe/worker.conf
+Environment=CREDENTIALS_DIRECTORY=/run/secrets
+Secret=dottius-dispatcher,target=dispatcher.pem,uid=10002,gid=10000,mode=0400
+Volume=%h/.local/share/dottius-inbox:/var/lib/dottius-observe:rw,z
+Exec=python3 -m scripts.dottius_worker
+
+[Service]
+Restart=no
+RuntimeMaxSec=5min
+LimitCORE=0

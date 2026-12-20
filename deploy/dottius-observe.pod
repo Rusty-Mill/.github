@@ -1,0 +1,10 @@
+[Unit]
+Description=Hive Dottius observation pod
+
+[Pod]
+PodName=dottius-observe
+ExitPolicy=continue
+PublishPort=127.0.0.1:9387:9387
+
+[Install]
+WantedBy=default.target

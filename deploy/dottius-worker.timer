@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the local Dottius inbox
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

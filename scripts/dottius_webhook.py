@@ -4,8 +4,10 @@ import hmac
 import json
 import re
 import sqlite3
+import stat
 import time
 from contextlib import closing
+from pathlib import Path
 
 from scripts.dottius_queue import CONFIG, OWNER, OWNER_ID, read_inputs
 
@@ -123,6 +125,27 @@ class Inbox:
         with closing(self.connect()) as db, db:
             return db.execute("DELETE FROM pending WHERE repo=? AND generation=?",
                               (name, generation)).rowcount == 1
+
+
+class PodInbox(Inbox):
+    """Open the pre-provisioned shared database without creating a replacement."""
+
+    path_on_disk = Path("/var/lib/dottius-observe/inbox.db")
+    owner = (10001, 10000)
+
+    def __init__(self):
+        super().__init__(self.path_on_disk)
+
+    def connect(self):
+        directory = self.path.parent.lstat()
+        database = self.path.lstat()
+        if (directory.st_mode != (stat.S_IFDIR | 0o2770)
+                or database.st_mode != (stat.S_IFREG | 0o660)
+                or database.st_nlink != 1
+                or any((entry.st_uid, entry.st_gid) != self.owner
+                       for entry in (directory, database))):
+            raise PermissionError("Unsafe shared inbox ownership or permissions")
+        return sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=2)
 
 
 class Receiver:
