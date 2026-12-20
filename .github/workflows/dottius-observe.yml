@@ -1,0 +1,66 @@
+name: Dottius event observation
+run-name: dottius-observe-v1 ${{ github.event.client_payload.repository_id }} ${{ github.event.client_payload.generation }}
+on:
+  repository_dispatch:
+    types: [dottius-observe-v1]
+permissions: {}
+jobs:
+  observe:
+    name: observe
+    if: >-
+      github.repository == 'Rusty-Mill/.github' &&
+      github.repository_id == '1311273707' &&
+      github.run_attempt == 1 && github.event.sender.type == 'Bot' &&
+      vars.DOTTIUS_DISPATCHER_BOT_ID != '' &&
+      github.actor_id == vars.DOTTIUS_DISPATCHER_BOT_ID &&
+      github.sha == vars.DOTTIUS_OBSERVE_REVISION &&
+      github.ref == 'refs/heads/add-profile-readme' &&
+      vars.DOTTIUS_APP_QUEUE == 'observe' &&
+      vars.DOTTIUS_ORG_QUEUE_ENABLED == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: dottius-organization-queue
+    permissions:
+      contents: read
+    env:
+      QUEUE_MODE: observe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate observe request
+        id: validate
+        env:
+          BOT_ID: ${{ vars.DOTTIUS_DISPATCHER_BOT_ID }}
+          HOST_REVISION: ${{ vars.DOTTIUS_OBSERVE_REVISION }}
+          CONFIGURED_MODE: ${{ vars.DOTTIUS_APP_QUEUE }}
+          MANUAL: ${{ vars.DOTTIUS_ORG_QUEUE_ENABLED }}
+        run: python3 -m scripts.dottius_observe validate
+      - name: Mint read-only target token
+        id: app
+        if: steps.validate.outputs.target != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          app-id: '5980572'
+          private-key: ${{ secrets.DOTTIUS_QUEUE_PILOT_PRIVATE_KEY }}
+          owner: Rusty-Mill
+          repositories: ${{ steps.validate.outputs.target }}
+          permission-actions: read
+          permission-checks: read
+          permission-contents: read
+          permission-pull-requests: read
+          permission-merge-queues: read
+          skip-token-revoke: true
+      - name: Scan enrolled repository
+        if: steps.app.outputs.token != ''
+        env:
+          TARGET_REPO: ${{ steps.validate.outputs.target }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          INSTALLATION_ID: ${{ steps.app.outputs.installation-id }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: python3 scripts/dottius_queue.py scan
+      - name: Revoke and verify target token
+        if: always() && steps.app.outputs.token != ''
+        env:
+          TARGET_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 -m scripts.dottius_observe revoke

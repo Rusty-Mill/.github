@@ -36,6 +36,15 @@ class Refused(Exception):
     pass
 
 
+class EvidenceUnavailable(Refused):
+    """A scan could not collect evidence needed to evaluate a PR."""
+
+
+def require_evidence(condition, message):
+    if not condition:
+        raise EvidenceUnavailable(message)
+
+
 def require(condition, message):
     if not condition:
         raise Refused(message)
@@ -73,7 +82,7 @@ def read_inputs(env, profiles):
 def api(path, *fields):
     # Never log API response bodies or subprocess stderr: both may contain untrusted data.
     result = subprocess.run(["gh", "api", path, *fields], capture_output=True, text=True, timeout=45)
-    require(result.returncode == 0, "GitHub API request failed; inspect before attempting any new dispatch.")
+    require_evidence(result.returncode == 0, "GitHub API request failed; inspect before attempting any new dispatch.")
     return json.loads(result.stdout)
 
 
@@ -110,9 +119,16 @@ def verify_workflow(call, repo, pr, number, head, pin, check, tip):
     for page in range(1, 11):
         batch = call(f"{run_path}/attempts/{attempt}/jobs?per_page=100&page={page}")
         jobs = batch.get("jobs")
-        require(isinstance(jobs, list), "Missing job list.")
+        require_evidence(isinstance(jobs, list), "Missing job list.")
         job = next((item for item in jobs if item.get("id") == job_id), None)
-        if job or len(jobs) < 100:
+        if job:
+            break
+        seen = (page - 1) * 100 + len(jobs)
+        total = batch.get("total_count")
+        if len(jobs) < 100 or page == 10:
+            require_evidence((type(total) is int and total == seen)
+                             or ("total_count" not in batch and len(jobs) < 100),
+                             "Incomplete Actions job search.")
             break
     require(job, "Gate job absent from the current attempt.")
     check_id = check.get("id")
@@ -152,6 +168,8 @@ def preflight(call, name, number, head, profile):
     full = f"{OWNER}/{name}"
     repo = f"repos/{full}"
     pr = call(f"{repo}/pulls/{number}")
+    require_evidence({"state", "draft", "mergeable_state", "head", "base"} <= pr.keys(),
+                     "Missing PR details.")
     require(pr.get("state") == "open" and pr.get("draft") is False and pr.get("mergeable_state") == "clean"
             and pr.get("head", {}).get("sha") == head
             and (pr.get("head", {}).get("repo") or {}).get("full_name") == full
@@ -180,7 +198,7 @@ def preflight(call, name, number, head, profile):
     tip = live["commit"].get("sha")
     require(isinstance(tip, str) and re.fullmatch(r"[0-9a-f]{40}", tip), "Invalid default branch SHA.")
     effective = call(f"{repo}/rules/branches/{branch}?per_page=100")
-    require(isinstance(effective, list) and len(effective) < 100, "Effective branch rules incomplete.")
+    require_evidence(isinstance(effective, list) and len(effective) < 100, "Effective branch rules incomplete.")
     require(any(r.get("ruleset_id") == profile["ruleset_id"] and r.get("type") == "merge_queue"
                 and r.get("parameters", {}).get("merge_method") == "MERGE" for r in effective),
             "Pinned queue rule does not apply to the target branch.")
@@ -192,8 +210,11 @@ def preflight(call, name, number, head, profile):
         require(isinstance(context, str) and context and isinstance(integration, int), "Untrusted check provider.")
         query = urlencode({"check_name": context, "filter": "latest", "per_page": 2})
         result = call(f"{repo}/commits/{head}/check-runs?{query}")
-        runs = result.get("check_runs", [])
-        require(result.get("total_count") == 1 and len(runs) == 1, "Required check missing or ambiguous.")
+        runs = result.get("check_runs")
+        total = result.get("total_count")
+        require_evidence(type(total) is int and total >= 0 and isinstance(runs, list)
+                         and len(runs) == min(total, 2), "Incomplete required check results.")
+        require(total == 1, "Required check missing or ambiguous.")
         check = runs[0]
         require(check.get("name") == context and check.get("app", {}).get("id") == integration
                 and check.get("head_sha") == head and check.get("status") == "completed"
@@ -202,27 +223,55 @@ def preflight(call, name, number, head, profile):
         verify_workflow(call, repo, pr, number, head, pin, check, tip)
     review = github_clearance(call, repo, number, head)
     result = call("graphql", "-f", f"name={name}", "-F", f"number={number}", "-f", f"query={READ_QUERY}")
-    require(not result.get("errors"), "PR queue state unavailable.")
+    require_evidence(not result.get("errors"), "PR queue state unavailable.")
     repository = (result.get("data") or {}).get("repository") or {}
     current = repository.get("defaultBranchRef") or {}
+    require_evidence(current.get("name") and (current.get("target") or {}).get("oid")
+                     and repository.get("pullRequest"), "Missing GraphQL branch or PR evidence.")
     require(current.get("name") == profile["default_branch"] and (current.get("target") or {}).get("oid") == tip,
             "Default branch changed or unavailable during verification.")
     state = repository.get("pullRequest") or {}
+    require_evidence({"state", "isDraft", "headRefOid", "baseRefName", "isMergeQueueEnabled",
+                      "isInMergeQueue", "autoMergeRequest", "reviewDecision", "id"} <= state.keys(),
+                     "Missing PR queue state.")
     require(state.get("state") == "OPEN" and state.get("isDraft") is False and state.get("headRefOid") == head
             and state.get("baseRefName") == profile["default_branch"] and state.get("isMergeQueueEnabled") is True
             and state.get("isInMergeQueue") is False and "autoMergeRequest" in state and state["autoMergeRequest"] is None
             and "reviewDecision" in state and state["reviewDecision"] in (None, "APPROVED")
             and isinstance(state.get("id"), str) and state["id"], "PR queue state or review decision blocks admission.")
-    # Only a complete, empty filtered connection permits admission.
-    history = state.get("queueHistory")
-    require(isinstance(history, dict) and type(history.get("pageCount")) is int
-            and history["pageCount"] == 0 and history.get("nodes") == []
-            and history.get("pageInfo") == {"hasNextPage": False, "hasPreviousPage": False},
-            "Previous queue activity or incomplete queue history.")
-    threads = state["reviewThreads"]
-    require(state["labels"]["totalCount"] == 0 and threads["pageInfo"]["hasNextPage"] is False
-            and all(t["isResolved"] is True for t in threads["nodes"]), "Labels or open review threads.")
+    verify_connections(state)
     return state["id"], tip, review
+
+
+def verify_connections(state):
+    # One observed blocker is decisive. Absence of blockers requires complete pages.
+    label_info = state.get("labels")
+    labels = label_info.get("totalCount") if isinstance(label_info, dict) else None
+    threads = state.get("reviewThreads") or {}
+    nodes = threads.get("nodes") if isinstance(threads, dict) else None
+    history = state.get("queueHistory") or {}
+    events = history.get("nodes") if isinstance(history, dict) else None
+    if type(labels) is int and labels > 0:
+        raise Refused("Labels or open review threads.")
+    if isinstance(nodes, list) and any(isinstance(t, dict) and t.get("isResolved") is False for t in nodes):
+        raise Refused("Labels or open review threads.")
+    if isinstance(events, list) and any(isinstance(e, dict) and e.get("__typename") in
+                                        ("AddedToMergeQueueEvent", "RemovedFromMergeQueueEvent")
+                                        for e in events):
+        raise Refused("Previous queue activity.")
+
+    require_evidence(isinstance(history, dict), "Missing queue history.")
+    page = history.get("pageInfo")
+    require_evidence(type(history.get("pageCount")) is int and history["pageCount"] == 0
+                     and events == [] and isinstance(page, dict)
+                     and page.get("hasNextPage") is False and page.get("hasPreviousPage") is False,
+                     "Incomplete queue history.")
+    require_evidence(type(labels) is int and labels == 0, "Missing label count.")
+    require_evidence(isinstance(threads, dict) and isinstance(threads.get("pageInfo"), dict)
+                     and threads["pageInfo"].get("hasNextPage") is False
+                     and isinstance(nodes, list)
+                     and all(isinstance(t, dict) and t.get("isResolved") is True for t in nodes),
+                     "Incomplete review threads.")
 
 
 def execute(call, env, profiles):
@@ -262,7 +311,7 @@ def github_clearance(call, repo, number, head):
 
     def records(path):
         rows = call(path + "?per_page=100")
-        require(isinstance(rows, list) and len(rows) < 100, "Missing or truncated PR evidence.")
+        require_evidence(isinstance(rows, list) and len(rows) < 100, "Missing or truncated PR evidence.")
         return rows
 
     reviews = records(pr + "/reviews")
@@ -313,6 +362,9 @@ def scheduled_mode(env):
 
 
 def scan(call, env, profiles):
+    event_scan = env.get("GITHUB_EVENT_NAME") == "repository_dispatch"
+    if event_scan:
+        require(env["QUEUE_MODE"] == "observe", "Event scans are read-only.")
     mode = scheduled_mode(env)
     if mode != env["QUEUE_MODE"]:
         print("No matching GitHub policy grant. Read-only scan.", flush=True)
@@ -334,6 +386,9 @@ def scan(call, env, profiles):
                 receipt["policy_revision"] = env["GITHUB_SHA"]
                 print(json.dumps(receipt), flush=True)
         except Refused as error:
+            # A successful event run releases durable work. An API failure must preserve it.
+            if event_scan and isinstance(error, EvidenceUnavailable):
+                raise
             print(json.dumps({"pr": int(number), "blocked": str(error)}))
 
 
