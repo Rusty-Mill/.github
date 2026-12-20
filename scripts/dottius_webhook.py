@@ -25,6 +25,10 @@ ACTIONS = {
 }
 
 
+def reject_constant(value):
+    raise ValueError("Invalid JSON constant")
+
+
 def unique_object(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -152,7 +156,8 @@ class Receiver:
         delivery = env["HTTP_X_GITHUB_DELIVERY"].lower()
         if not DELIVERY.fullmatch(delivery):
             return "400 Bad Request"
-        data = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object)
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_constant=reject_constant)
         name = target(env["HTTP_X_GITHUB_EVENT"], data, self.profiles)
         if name is None:
             return "204 No Content"
@@ -167,5 +172,7 @@ class Receiver:
         except (OSError, sqlite3.Error):
             status = "503 Service Unavailable"
         headers = [("Allow", "POST")] if status.startswith("405") else []
+        if status != "204 No Content":
+            headers.extend([("Content-Type", "text/plain"), ("Content-Length", "0")])
         start_response(status, headers)
         return []

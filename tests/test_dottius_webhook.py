@@ -9,6 +9,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import UUID
+from wsgiref.util import setup_testing_defaults
+from wsgiref.validate import validator
 
 from scripts import dottius_webhook as hook
 
@@ -46,6 +48,34 @@ class Replay(unittest.TestCase):
         self.assertEqual(self.app(dict(env, **changes), lambda s, h: status.append(s)), [])
         return int(status[0][:3])
 
+    def test_wsgi_response_contract(self):
+        body = json.dumps(event()).encode()
+        env = {"REQUEST_METHOD": "POST", "CONTENT_TYPE": "application/json",
+               "QUERY_STRING": "", "CONTENT_LENGTH": str(len(body)),
+               "HTTP_X_GITHUB_DELIVERY": str(UUID(int=1)), "HTTP_X_GITHUB_EVENT": "pull_request",
+               "HTTP_X_HUB_SIGNATURE_256": "sha256=" + hmac.digest(SECRET, body, "sha256").hex()}
+        setup_testing_defaults(env)
+        app = validator(self.app)
+        for method, code in (("POST", 202), ("POST", 204), ("GET", 405)):
+            response = []
+            request = dict(env, REQUEST_METHOD=method)
+            request["wsgi.input"] = io.BytesIO(body)
+            result = app(request, lambda status, headers: response.append((status, dict(headers))))
+            try:
+                self.assertEqual(b"".join(result), b"")
+            finally:
+                result.close()
+            status, headers = response[0]
+            self.assertEqual(int(status[:3]), code)
+            if code == 204:
+                self.assertEqual(headers, {})
+            else:
+                self.assertEqual(headers["Content-Length"], "0")
+                self.assertEqual(headers["Content-Type"], "text/plain")
+            if code == 405:
+                self.assertEqual(headers["Allow"], "POST")
+        self.assertEqual(self.inbox.ready(115), [(MILL, 1)])
+
     def test_authentication_before_parsing(self):
         for signature in ("", "sha256=" + "0"*64, "sha1=abc", "é"):
             self.assertEqual(self.send(raw=b"{", HTTP_X_HUB_SIGNATURE_256=signature), 403)
@@ -62,6 +92,11 @@ class Replay(unittest.TestCase):
         self.assertEqual(self.send(HTTP_X_GITHUB_DELIVERY="bad"), 400)
         for raw in (b"{", b"[]", b'{"action":"edited","action":"opened"}', b"\xff"):
             self.assertEqual(self.send(raw=raw), 400)
+        self.assertFalse(self.inbox.ready(999))
+
+    def test_non_json_constants_are_rejected(self):
+        for value in ("NaN", "Infinity", "-Infinity"):
+            self.assertEqual(self.send(data=dict(event(), extra=float(value))), 400)
         self.assertFalse(self.inbox.ready(999))
 
     def test_identity_and_host_exclusion(self):
