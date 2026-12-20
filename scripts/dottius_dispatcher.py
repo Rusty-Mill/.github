@@ -28,9 +28,15 @@ class Dispatcher:
                 raise ValueError("Invalid or ambiguous repository ID")
             self.ids[name] = profile["id"]
         with closing(inbox.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS observe_claims(
                 repo TEXT PRIMARY KEY, repository_id INTEGER UNIQUE NOT NULL,
                 generation INTEGER UNIQUE NOT NULL, claimed INTEGER NOT NULL)""")
+
+            # Upgrade existing inboxes conservatively. Old claims lack cleanup evidence.
+            columns = {row[1] for row in db.execute("PRAGMA table_info(observe_claims)")}
+            if "accepted" not in columns:
+                db.execute("ALTER TABLE observe_claims ADD COLUMN accepted INTEGER NOT NULL DEFAULT 0")
 
     def dispatch(self, now, *, mode, manual):
         if mode != "observe" or manual != "false":
@@ -41,7 +47,7 @@ class Dispatcher:
                 raise ValueError("Untrusted pending work")
             identifier = self.ids[name]
             with closing(self.inbox.connect()) as db, db:
-                claimed = db.execute("""INSERT INTO observe_claims
+                claimed = db.execute("""INSERT INTO observe_claims(repo,repository_id,generation,claimed)
                     SELECT repo, ?, generation, ? FROM pending
                     WHERE repo=? AND generation=? AND due<=?
                     ON CONFLICT DO NOTHING""", (identifier, now, name, generation, now))
@@ -53,18 +59,29 @@ class Dispatcher:
                 status = self.post(PATH, payload)
             except OSError:
                 status = None
-            # Even a successful HTTP response proves only that the request was accepted.
-            results.append((name, generation, "accepted" if status == 204 else "reconcile"))
+            # The transport returns 204 only after revoking its dispatch token.
+            outcome = "reconcile"
+            if status == 204:
+                with closing(self.inbox.connect()) as db, db:
+                    updated = db.execute("""UPDATE observe_claims SET accepted=1
+                        WHERE repo=? AND repository_id=? AND generation=? AND accepted=0""",
+                                         (name, identifier, generation))
+                    if updated.rowcount == 1:
+                        outcome = "accepted"
+            results.append((name, generation, outcome))
         return results
 
-    def complete_verified(self, repository_id, generation, *, success):
+    def complete_verified(self, repository_id, generation, *, success, run_created):
         """Trusted internal callback only. Never pass webhook fields directly here."""
         if success is not True or not positive(repository_id) or not positive(generation):
             return False
+        if not positive(run_created):
+            return False
         with closing(self.inbox.connect()) as db, db:
             row = db.execute("""DELETE FROM observe_claims
-                WHERE repository_id=? AND generation=? RETURNING repo""",
-                             (repository_id, generation)).fetchone()
+                WHERE repository_id=? AND generation=? AND accepted=1
+                AND claimed<=? RETURNING repo""",
+                             (repository_id, generation, run_created)).fetchone()
             if not row:
                 return False
             db.execute("DELETE FROM pending WHERE repo=? AND generation=?", (row[0], generation))
