@@ -11,9 +11,17 @@ Python services are needed. No unit is installed by checking out this tree.
    Build from a clean, reviewed checkout using a trusted Fedora image digest
    and a local release tag. Run the offline tests before promoting the image
    to localhost/dottius-observe:reviewed. Record the built image ID.
-2. Create ~/.local/share/dottius-inbox under the dedicated pod account.
-   Use podman unshare to assign the directory UID 10001, GID 10000 and
-   mode 2770. The two UIDs share only the writable inbox bind mount with
+2. For a **new installation only**, create the parent ~/.local/share under
+   the pod account and run from the repository root
+   `podman unshare sh deploy/init-inbox.sh "$HOME/.local/share/dottius-inbox"`.
+   This creates the directory (2770) and inbox.db (0660) as 10001:10000.
+   SQLite defaults can deny writes to the worker even with umask 007.
+   Both processes refuse missing or unsafe files. Never reinitialize an
+   existing installation. If permissions need repair, back up the stopped
+   inbox including journals, verify ownership and restore the modes in place
+   inside podman unshare. Recover missing state from a verified backup and
+   reconcile outstanding claims before restarting.
+   The two UIDs share only the writable inbox bind mount with
    shared SELinux labeling. Persist it across restarts and protect it from
    rollback. Both processes can modify this state. Do not use a network
    filesystem. Keep the checkout, container engine socket and keys outside it.
@@ -72,6 +80,8 @@ set -eu
 test "$(id -u)" != 0
 test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
 python3 -W error -m unittest discover -s tests -v
+# Exercise both container UIDs against a disposable inbox with no network or keys.
+sh deploy/test-inbox.sh
 QUADLET_UNIT_DIRS="$PWD/deploy" /usr/lib/systemd/system-generators/podman-system-generator --user --dryrun
 ```
 

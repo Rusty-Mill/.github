@@ -10,11 +10,10 @@ from pathlib import Path
 
 from scripts.dottius_dispatcher import Dispatcher, EVENT, positive
 from scripts.dottius_transport import AppTransport, ROOT, require
-from scripts.dottius_webhook import Inbox
+from scripts.dottius_webhook import PodInbox
 
 APP_ID = 6312250
 INSTALLATION = 195236441
-INBOX = "/var/lib/dottius-observe/inbox.db"
 
 
 def encode(data):
@@ -70,8 +69,7 @@ def cycle(inbox, app, env, now):
 if __name__ == "__main__":
     os.umask(0o007)
     try:
-        require(Path(INBOX).is_file())
-        results = cycle(Inbox(INBOX), AppTransport(INSTALLATION, signed_jwt), os.environ, int(time.time()))
+        results = cycle(PodInbox(), AppTransport(INSTALLATION, signed_jwt), os.environ, int(time.time()))
         print(json.dumps(results))
         sys.exit(int(any(state == "reconcile" for _, _, state in results)))
     except Exception:
