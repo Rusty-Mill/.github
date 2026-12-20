@@ -1,0 +1,20 @@
+[Unit]
+Description=Hive Dottius webhook receiver
+
+[Container]
+Pod=dottius-observe.pod
+Image=localhost/dottius-observe:reviewed
+Pull=never
+User=10001
+Group=10000
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+Environment=CREDENTIALS_DIRECTORY=/run/secrets
+Secret=dottius-webhook,target=webhook.secret,uid=10001,gid=10000,mode=0400
+Volume=%h/.local/share/dottius-inbox:/var/lib/dottius-observe:rw,z
+Exec=python3 -m gunicorn --umask 7 --workers 2 --bind 0.0.0.0:9387 --timeout 15 scripts.dottius_receiver:create_app()
+
+[Service]
+Restart=on-failure
+LimitCORE=0
