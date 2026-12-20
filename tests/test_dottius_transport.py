@@ -49,7 +49,7 @@ class Transport(unittest.TestCase):
                 self.assertEqual((path, bearer), ("/installation/token", "temporary"))
                 return revoke, None
             self.assertEqual((method, bearer), ("GET", "temporary"))
-            if path.endswith("/attempts/1/jobs"):
+            if path == "/repos/Rusty-Mill/.github/actions/runs/31/attempts/1/jobs":
                 return 200, dict(jobs=[self.job], total_count=count)
             self.assertEqual(path, "/repos/Rusty-Mill/.github/actions/runs/31")
             return 200, next(reads)
@@ -142,6 +142,40 @@ class Transport(unittest.TestCase):
                        dict(display_title="dottius-observe-v1 1347460591 2"), dict(conclusion="failure")):
             with patch.dict(self.run, change):
                 self.assertFalse(self.verify())
+        self.assertFalse(self.verify(after=dict(self.run, run_attempt=2)))
+        self.assertTrue(self.inbox.ready(15))
+
+    def test_documented_attempt_jobs_without_job_attempt(self):
+        self.send()
+        # GitHub's attempt-specific jobs example omits the redundant job run_attempt.
+        self.job = dict(id=71, run_id=31, head_sha=REV, name="observe",
+                        status="completed", conclusion="success",
+                        steps=[dict(name="Set up job", number=1, status="completed",
+                                    conclusion="success"), *self.job["steps"]])
+        self.assertNotIn("run_attempt", self.job)
+        self.assertTrue(self.verify())
+        self.assertFalse(self.inbox.ready(15))
+
+    def test_optional_job_attempt_must_be_integer_one_when_present(self):
+        self.send()
+        for attempt in (None, True, False, 1.0, "1", 0, 2, [], {}):
+            with self.subTest(attempt=attempt), patch.dict(self.job, run_attempt=attempt):
+                self.assertFalse(self.verify())
+                self.assertTrue(self.inbox.ready(15))
+        self.assertTrue(self.verify())
+
+    def test_missing_job_attempt_does_not_relax_other_checks(self):
+        self.send()
+        del self.job["run_attempt"]
+        for field, value in (("run_id", 32), ("head_sha", "b"*40), ("steps", [])):
+            with patch.dict(self.job, {field: value}):
+                self.assertFalse(self.verify())
+        for attempt in (None, 2, True):
+            with patch.dict(self.run, run_attempt=attempt):
+                self.assertFalse(self.verify())
+        with patch.dict(self.run):
+            del self.run["run_attempt"]
+            self.assertFalse(self.verify())
         self.assertFalse(self.verify(after=dict(self.run, run_attempt=2)))
         self.assertTrue(self.inbox.ready(15))
 

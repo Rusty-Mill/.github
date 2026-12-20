@@ -18,7 +18,11 @@ For verification, accept a candidate run ID as an untrusted hint. Select the
 target and generation from the durable claim. Load the bot user ID, workflow
 ID and full reviewed host SHA from protected configuration. Never derive pins
 from the event. AppTransport.verify uses a separate Actions read token and
-reads the run before and after fetching first-attempt jobs. It only completes
+requires a stable first-attempt run before and after fetching
+[attempt 1 jobs](https://docs.github.com/en/rest/actions/workflow-jobs?apiVersion=2026-03-10#list-jobs-for-a-workflow-run-attempt)
+from `/attempts/1/jobs`. The run must report integer `run_attempt` 1.
+An individual job may omit this field. If supplied it must also be integer 1.
+The verifier only completes
 a matching claim after successful cleanup of the verification token.
 
 ## Required future workflow

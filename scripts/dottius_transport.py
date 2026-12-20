@@ -109,8 +109,10 @@ class AppTransport:
                 require(matches(jobs, total_count=1) and isinstance(jobs.get("jobs"), list)
                         and len(jobs["jobs"]) == 1)
                 job = jobs["jobs"][0]
-                require(matches(job, name="observe", run_id=run_id, run_attempt=1,
+                require(matches(job, name="observe", run_id=run_id,
                                 head_sha=revision, status="completed", conclusion="success"))
+                # The attempt-specific endpoint binds the job even when GitHub omits this field.
+                require("run_attempt" not in job or matches(job, run_attempt=1))
                 steps = job.get("steps")
                 require(isinstance(steps, list) and all(isinstance(s, dict) for s in steps))
                 selected = [s for s in steps if s.get("name") in STEPS]
