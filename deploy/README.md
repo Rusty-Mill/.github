@@ -9,8 +9,13 @@ Python services are needed. No unit is installed by checking out this tree.
 
 1. On Hive verify the installed Quadlet supports StartWithPod and ExitPolicy.
    Build from a clean, reviewed checkout using a trusted Fedora image digest
-   and a local release tag. Run the offline tests before promoting the image
-   to localhost/dottius-observe:reviewed. Record the built image ID.
+   and a unique local tag under `localhost/dottius-observe`. Record the
+   build ID and its manifest digest from
+   `podman image inspect --format '{{.Digest}}' "$BUILD_ID"` in the reviewed
+   release record alongside the source commit. Use that approved digest
+   for the preflight below. Never resolve a tag at launch. Keep a local
+   copy of the reviewed image. If unavailable, stop and recover that exact
+   build. Run the preflight again for every image change.
 2. For a **new installation only**, create the parent ~/.local/share under
    the pod account and run from the repository root
    `podman unshare sh deploy/init-inbox.sh "$HOME/.local/share/dottius-inbox"`.
@@ -36,8 +41,10 @@ Python services are needed. No unit is installed by checking out this tree.
    QUEUE_MODE=observe, MANUAL=false, BOT_ID (dispatcher bot user ID),
    WORKFLOW_ID (numeric dottius-observe.yml ID) and HOST_REVISION (reviewed
    merged host SHA). Match the protected verifier and host-side controls.
-5. Stage the .pod and .container files under ~/.config/containers/systemd/
-   and dottius-worker.timer under ~/.config/systemd/user/. Inspect the
+5. Only after startup authorization, install the .pod and both .container
+   files together from the verified preflight output under
+   ~/.config/containers/systemd/ while stopped. Never install the templates.
+   Install dottius-worker.timer under ~/.config/systemd/user/. Inspect the
    generated user units with the installed Quadlet generator. Do not enable
    the timer, expose the receiver or dispatch until authorized. Defer copying
    the pod unit until approved for startup because its Install section
@@ -81,11 +88,16 @@ test "$(id -u)" != 0
 test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
 python3 -W error -m unittest discover -s tests -v
 # Exercise both container UIDs against a disposable inbox with no network or keys.
-sh deploy/test-inbox.sh
-QUADLET_UNIT_DIRS="$PWD/deploy" /usr/lib/systemd/system-generators/podman-system-generator --user --dryrun
+# Set REVIEWED_DIGEST to sha256:<64 lowercase hex digits> from the release record.
+mkdir -p "$HOME/.local/share"
+out=$(mktemp -d)/quadlets
+sh deploy/test-inbox.sh "$REVIEWED_DIGEST" "$out"
+QUADLET_UNIT_DIRS="$out" /usr/lib/systemd/system-generators/podman-system-generator --user --dryrun
 ```
 
-Inspect the generated commands for one pod, separate secrets, the shared
+Verify both generated launch commands use the same literal
+`localhost/dottius-observe@sha256:…` from the release record and never pull.
+Reject any mismatch or incomplete output. Inspect for one pod, separate secrets, the shared
 inbox and loopback-only port. Copy worker.conf.example outside the checkout
 and populate the nonsecret fields only after confirming the trusted values.
 Do not generate a new key until the encrypted destination on Hive is ready.

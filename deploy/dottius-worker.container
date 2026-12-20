@@ -6,7 +6,7 @@ Requires=dottius-receiver.service
 [Container]
 Pod=dottius-observe.pod
 StartWithPod=false
-Image=localhost/dottius-observe:reviewed
+Image=@@REVIEWED_IMAGE@@
 Pull=never
 User=10002
 Group=10000

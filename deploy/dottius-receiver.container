@@ -3,7 +3,7 @@ Description=Hive Dottius webhook receiver
 
 [Container]
 Pod=dottius-observe.pod
-Image=localhost/dottius-observe:reviewed
+Image=@@REVIEWED_IMAGE@@
 Pull=never
 User=10001
 Group=10000
