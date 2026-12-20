@@ -1,0 +1,8 @@
+{
+  "name": "Rusty Mill Observe Dispatcher",
+  "url": "https://github.com/Rusty-Mill/.github",
+  "public": false,
+  "hook_attributes": {"active": false},
+  "default_permissions": {"contents": "write", "actions": "read"},
+  "default_events": []
+}
