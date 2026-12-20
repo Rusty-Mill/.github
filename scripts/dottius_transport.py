@@ -3,6 +3,7 @@ import http.client
 import json
 import re
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 
 from scripts.dottius_dispatcher import EVENT, HOST, PATH, positive
 from scripts.dottius_queue import INSTALLATION_ID
@@ -100,6 +101,10 @@ class AppTransport:
                         and matches(run.get("repository"), id=HOST_ID, full_name=HOST)
                         and matches(run.get("actor"), id=actor, type="Bot")
                         and matches(run.get("triggering_actor"), id=actor, type="Bot"))
+                created = run.get("created_at")
+                require(isinstance(created, str))
+                started = datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ")
+                run_created = int(started.replace(tzinfo=timezone.utc).timestamp())
                 jobs = get(path + "/attempts/1/jobs")
                 require(matches(jobs, total_count=1) and isinstance(jobs.get("jobs"), list)
                         and len(jobs["jobs"]) == 1)
@@ -116,4 +121,5 @@ class AppTransport:
                 require(numbers == sorted(set(numbers)) and get(path) == run)
         except (ValueError, OSError, http.client.HTTPException):
             return False
-        return dispatcher.complete_verified(repository_id, generation, success=True)
+        return dispatcher.complete_verified(repository_id, generation, success=True,
+                                            run_created=run_created)

@@ -22,7 +22,7 @@ class Transport(unittest.TestCase):
         self.api = Mock()
         self.app = t.AppTransport(77, lambda: "signed", api=self.api)
         self.worker = Dispatcher(self.inbox, self.app.post)
-        self.run = dict(id=31, run_attempt=1, event="repository_dispatch", head_sha=REV,
+        self.run = dict(created_at="1970-01-01T00:00:15Z", id=31, run_attempt=1, event="repository_dispatch", head_sha=REV,
                         head_branch="add-profile-readme", workflow_id=73, path=t.WORKFLOW,
                         status="completed", conclusion="success", repository=HOST,
                         actor=dict(id=52, type="Bot"), triggering_actor=dict(id=52, type="Bot"),
@@ -70,6 +70,29 @@ class Transport(unittest.TestCase):
                          [("rusty_mill", 1, "reconcile")])
         self.assertFalse(self.send())
         self.assertTrue(self.inbox.ready(15))
+
+        self.worker = Dispatcher(Inbox(self.inbox.path), self.app.post)
+        self.assertFalse(self.verify())
+        self.assertTrue(self.inbox.ready(15))
+        self.assertFalse(self.send())
+
+    def test_completion_racing_dispatch_cleanup(self):
+        def in_flight(path, payload):
+            self.assertFalse(self.verify())
+            self.assertTrue(self.inbox.ready(15))
+            return 204
+
+        self.worker.post = in_flight
+        self.assertEqual(self.worker.dispatch(15, mode="observe", manual="false")[0][-1], "accepted")
+        self.assertTrue(self.verify())
+
+    def test_run_must_not_predate_claim(self):
+        self.send()
+        for value in (None, "bad", "1970-01-01T00:00:14Z"):
+            with patch.dict(self.run, created_at=value):
+                self.assertFalse(self.verify())
+        self.assertTrue(self.inbox.ready(15))
+        self.assertTrue(self.verify())
 
     def test_host_only_distinct_scopes_and_acks(self):
         self.assertEqual(self.send(), [("rusty_mill", 1, "accepted")])

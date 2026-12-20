@@ -37,3 +37,17 @@ An ambiguous dispatch or rejected receipt leaves the claim pending. Alert on
 reconciliation results and stale claims. Do not automatically resend. Preserve
 the scheduled fallback, avoid restoring a reused generation namespace, and
 reconcile outstanding work before changing pins or restoring storage.
+
+## Durable completion
+
+The dispatcher records acceptance only after the transport confirms both
+dispatch and revocation of its Contents write token. During migration, every
+existing claim starts unconfirmed. A crash before the acceptance commit,
+an early receipt or failed cleanup cannot clear the pending work. Recheck
+an early receipt after acceptance. Reconcile unconfirmed claims manually
+without replaying the dispatch. Stop all old workers before upgrading.
+
+The final transaction also requires GitHub's run creation time to be at
+least the claim time in UTC seconds. Use synchronized clocks. Clock skew
+may require reconciliation. This check does not make it safe to reuse
+generation numbers after a database restore.

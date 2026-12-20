@@ -39,10 +39,10 @@ class DispatchTests(unittest.TestCase):
         self.worker = Dispatcher(Inbox(self.path), self.post)
         for repo, generation, result in ((1315457231, 1, True), (1347460591, 2, True),
                                           (1347460591, True, True), (1347460591, 1, False)):
-            self.assertFalse(self.worker.complete_verified(repo, generation, success=result))
+            self.assertFalse(self.worker.complete_verified(repo, generation, run_created=115, success=result))
         self.assertEqual(self.poll(), [])
-        self.assertTrue(self.worker.complete_verified(1347460591, 1, success=True))
-        self.assertFalse(self.worker.complete_verified(1347460591, 1, success=True))
+        self.assertTrue(self.worker.complete_verified(1347460591, 1, run_created=115, success=True))
+        self.assertFalse(self.worker.complete_verified(1347460591, 1, run_created=115, success=True))
         self.assertFalse(self.inbox.ready(115))
         self.assertEqual(self.post.call_count, 1)
 
@@ -50,7 +50,7 @@ class DispatchTests(unittest.TestCase):
         self.poll()
         self.inbox.record("b", b"hold", "rusty_mill", 116)
         self.assertFalse(self.poll(117))
-        self.assertTrue(self.worker.complete_verified(1347460591, 1, success=True))
+        self.assertTrue(self.worker.complete_verified(1347460591, 1, run_created=115, success=True))
         self.assertEqual(self.poll(117), [("rusty_mill", 2, "accepted")])
 
     def test_uncertain_results_freeze_each_repo(self):
@@ -87,10 +87,22 @@ class DispatchTests(unittest.TestCase):
             db.execute("""CREATE TRIGGER fail_delete BEFORE DELETE ON pending
                           BEGIN SELECT RAISE(ABORT, 'storage failure'); END""")
             with self.assertRaises(sqlite3.IntegrityError):
-                self.worker.complete_verified(1347460591, 1, success=True)
+                self.worker.complete_verified(1347460591, 1, run_created=115, success=True)
             db.execute("DROP TRIGGER fail_delete")
         self.worker = Dispatcher(Inbox(self.path), self.post)
         self.assertFalse(self.poll())
         self.post.assert_called_once()
         self.assertEqual(self.inbox.ready(115), [("rusty_mill", 1)])
-        self.assertTrue(self.worker.complete_verified(1347460591, 1, success=True))
+        self.assertTrue(self.worker.complete_verified(1347460591, 1, run_created=115, success=True))
+
+    def test_prior_schema_claim_requires_reconciliation(self):
+        with closing(self.inbox.connect()) as db, db:
+            db.execute("DROP TABLE observe_claims")
+            db.execute("""CREATE TABLE observe_claims(
+                repo TEXT PRIMARY KEY, repository_id INTEGER UNIQUE NOT NULL,
+                generation INTEGER UNIQUE NOT NULL, claimed INTEGER NOT NULL)""")
+            db.execute("INSERT INTO observe_claims VALUES ('rusty_mill',1347460591,1,115)")
+        self.worker = Dispatcher(Inbox(self.path), self.post)
+        self.assertFalse(self.worker.complete_verified(1347460591, 1, run_created=115, success=True))
+        self.assertFalse(self.poll())
+        self.assertTrue(self.inbox.ready(115))
