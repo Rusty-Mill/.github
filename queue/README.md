@@ -52,3 +52,5 @@ These checks cover the top-level workflow file only. They do not attest to every
 ## Validation
 
 Run `python3 -m unittest discover -s tests -v`. The offline test workflow has no App key and cannot enqueue.
+
+See the [offline webhook receiver and proposed integration](webhooks.md).
