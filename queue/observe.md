@@ -31,3 +31,9 @@ required PR evidence is truncated. Cleanup still runs. The verifier must
 leave the claim pending for reconciliation. A valid decision to block a PR
 because of a hold or failed CI is a completed evaluation. Scheduled scans
 retain their existing per-PR refusal behavior.
+
+A visible unresolved thread, label or prior queue event establishes a
+blocker even if other pages remain. Without a confirmed blocker, partial
+review threads, incomplete queue history, short check results or an
+exhausted job search with unseen records leave the event claim pending.
+A scheduled scan still refuses that PR and proceeds to the next candidate.

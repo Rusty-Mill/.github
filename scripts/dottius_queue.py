@@ -121,7 +121,14 @@ def verify_workflow(call, repo, pr, number, head, pin, check, tip):
         jobs = batch.get("jobs")
         require_evidence(isinstance(jobs, list), "Missing job list.")
         job = next((item for item in jobs if item.get("id") == job_id), None)
-        if job or len(jobs) < 100:
+        if job:
+            break
+        seen = (page - 1) * 100 + len(jobs)
+        total = batch.get("total_count")
+        if len(jobs) < 100 or page == 10:
+            require_evidence((type(total) is int and total == seen)
+                             or ("total_count" not in batch and len(jobs) < 100),
+                             "Incomplete Actions job search.")
             break
     require(job, "Gate job absent from the current attempt.")
     check_id = check.get("id")
@@ -203,8 +210,11 @@ def preflight(call, name, number, head, profile):
         require(isinstance(context, str) and context and isinstance(integration, int), "Untrusted check provider.")
         query = urlencode({"check_name": context, "filter": "latest", "per_page": 2})
         result = call(f"{repo}/commits/{head}/check-runs?{query}")
-        runs = result.get("check_runs", [])
-        require(result.get("total_count") == 1 and len(runs) == 1, "Required check missing or ambiguous.")
+        runs = result.get("check_runs")
+        total = result.get("total_count")
+        require_evidence(type(total) is int and total >= 0 and isinstance(runs, list)
+                         and len(runs) == min(total, 2), "Incomplete required check results.")
+        require(total == 1, "Required check missing or ambiguous.")
         check = runs[0]
         require(check.get("name") == context and check.get("app", {}).get("id") == integration
                 and check.get("head_sha") == head and check.get("status") == "completed"
@@ -229,18 +239,39 @@ def preflight(call, name, number, head, profile):
             and state.get("isInMergeQueue") is False and "autoMergeRequest" in state and state["autoMergeRequest"] is None
             and "reviewDecision" in state and state["reviewDecision"] in (None, "APPROVED")
             and isinstance(state.get("id"), str) and state["id"], "PR queue state or review decision blocks admission.")
-    # Only a complete, empty filtered connection permits admission.
-    history = state.get("queueHistory")
-    require_evidence(isinstance(history, dict) and isinstance(history.get("nodes"), list)
-                     and isinstance(history.get("pageInfo"), dict)
-                     and type(history.get("pageCount")) is int, "Missing queue history.")
-    require(history["pageCount"] == 0 and history.get("nodes") == []
-            and history.get("pageInfo") == {"hasNextPage": False, "hasPreviousPage": False},
-            "Previous queue activity or incomplete queue history.")
-    threads = state["reviewThreads"]
-    require(state["labels"]["totalCount"] == 0 and threads["pageInfo"]["hasNextPage"] is False
-            and all(t["isResolved"] is True for t in threads["nodes"]), "Labels or open review threads.")
+    verify_connections(state)
     return state["id"], tip, review
+
+
+def verify_connections(state):
+    # One observed blocker is decisive. Absence of blockers requires complete pages.
+    label_info = state.get("labels")
+    labels = label_info.get("totalCount") if isinstance(label_info, dict) else None
+    threads = state.get("reviewThreads") or {}
+    nodes = threads.get("nodes") if isinstance(threads, dict) else None
+    history = state.get("queueHistory") or {}
+    events = history.get("nodes") if isinstance(history, dict) else None
+    if type(labels) is int and labels > 0:
+        raise Refused("Labels or open review threads.")
+    if isinstance(nodes, list) and any(isinstance(t, dict) and t.get("isResolved") is False for t in nodes):
+        raise Refused("Labels or open review threads.")
+    if isinstance(events, list) and any(isinstance(e, dict) and e.get("__typename") in
+                                        ("AddedToMergeQueueEvent", "RemovedFromMergeQueueEvent")
+                                        for e in events):
+        raise Refused("Previous queue activity.")
+
+    require_evidence(isinstance(history, dict), "Missing queue history.")
+    page = history.get("pageInfo")
+    require_evidence(type(history.get("pageCount")) is int and history["pageCount"] == 0
+                     and events == [] and isinstance(page, dict)
+                     and page.get("hasNextPage") is False and page.get("hasPreviousPage") is False,
+                     "Incomplete queue history.")
+    require_evidence(type(labels) is int and labels == 0, "Missing label count.")
+    require_evidence(isinstance(threads, dict) and isinstance(threads.get("pageInfo"), dict)
+                     and threads["pageInfo"].get("hasNextPage") is False
+                     and isinstance(nodes, list)
+                     and all(isinstance(t, dict) and t.get("isResolved") is True for t in nodes),
+                     "Incomplete review threads.")
 
 
 def execute(call, env, profiles):

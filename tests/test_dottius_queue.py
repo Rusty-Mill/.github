@@ -314,6 +314,28 @@ class QueueTests(unittest.TestCase):
         fake = Fake()
         env = {key: ENV[key] for key in ("INSTALLATION_ID", "APP_SLUG", "TARGET_REPO")}
         env.update(QUEUE_MODE="observe", GITHUB_EVENT_NAME=event)
+        state = fake.data["state"]["data"]["repository"]["pullRequest"]
+        if case in ("threads", "visible_open", "visible_label", "resolved"):
+            threads = state["reviewThreads"]
+            threads["pageInfo"]["hasNextPage"] = case != "resolved"
+            threads["nodes"] = [{"isResolved": True} for _ in range(100)]
+            if case == "visible_open":
+                threads["nodes"][-1]["isResolved"] = False
+            if case == "visible_label":
+                state["labels"]["totalCount"] = 1
+        if case in ("history_next", "history_previous", "visible_removal"):
+            history = state["queueHistory"]
+            history["pageInfo"]["hasPreviousPage" if case == "history_previous" else "hasNextPage"] = True
+            if case == "visible_removal":
+                history.update(pageCount=1, nodes=[{"__typename": "RemovedFromMergeQueueEvent"}])
+        if case == "history_count":
+            state["queueHistory"]["pageCount"] = 1
+        if case == "short_checks":
+            fake.data["check"]["check_runs"] = []
+        if case == "job_limit":
+            fake.data["jobs"] = {"total_count": 1001, "jobs": [{"id": 99}] * 100}
+        if case == "short_jobs":
+            fake.data["jobs"] = {"total_count": 3, "jobs": []}
         if case == "graphql":
             fake.data["state"]["errors"] = [{"message": "partial data"}]
         if case == "missing":
@@ -332,7 +354,10 @@ class QueueTests(unittest.TestCase):
             path = command[2]
             if case == "rest" and path == f"repos/{FULL}/pulls/42":
                 return q.subprocess.CompletedProcess(command, 1, "", "API unavailable")
-            data = fake(path, *command[3:])
+            if case == "job_limit" and "/attempts/2/jobs?" in path:
+                data = fake.data["jobs"]
+            else:
+                data = fake(path, *command[3:])
             return q.subprocess.CompletedProcess(command, 0, json.dumps(data), "")
 
         with patch.object(q.sys, "argv", ["dottius_queue.py", "scan"]), \
@@ -347,6 +372,31 @@ class QueueTests(unittest.TestCase):
         for case in ("rest", "graphql", "missing", "partial", "truncated"):
             with self.subTest(case=case):
                 self.assertEqual(self.scan_exit(case), 1)
+
+    def test_incomplete_pages_preserve_event_claim_and_scheduled_behavior(self):
+        for case in ("threads", "history_next", "history_previous", "history_count",
+                     "short_checks", "job_limit", "short_jobs"):
+            with self.subTest(case=case):
+                self.assertEqual(self.scan_exit(case), 1)
+                self.assertEqual(self.scan_exit(case, "schedule"), 0)
+
+    def test_decisive_evidence_on_partial_pages(self):
+        for case in ("visible_open", "visible_label", "visible_removal", "resolved"):
+            with self.subTest(case=case):
+                self.assertEqual(self.scan_exit(case), 0)
+
+    def test_partial_threads_never_authorize_enqueue(self):
+        fake = Fake()
+        state = fake.data["state"]["data"]["repository"]["pullRequest"]
+        threads = state["reviewThreads"]
+        threads.update(nodes=[{"isResolved": True}], pageInfo={"hasNextPage": True})
+        with self.assertRaises(q.EvidenceUnavailable):
+            q.execute(fake, ENV, PROFILES)
+        threads["nodes"].append({"isResolved": False})
+        with self.assertRaises(q.Refused) as error:
+            q.execute(fake, ENV, PROFILES)
+        self.assertNotIsInstance(error.exception, q.EvidenceUnavailable)
+        self.assertEqual(fake.mutations, 0)
 
     def test_event_scan_cannot_use_a_write_grant(self):
         fake = Fake()
