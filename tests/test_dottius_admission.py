@@ -1,3 +1,4 @@
+import base64
 import copy
 import sqlite3
 import tempfile
@@ -145,6 +146,37 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.read()
 
+    def test_cli_get_compatible_with_older_gh(self):
+        for path, data, expected in [("/actions/jobs/101/logs", b"line\r\n", "line\r\n"),
+                                     ("/actions/runs/1", b'{"id":1}', {"id": 1})]:
+            with patch.object(a.subprocess, "check_output", return_value=data) as call:
+                self.assertEqual(a.get(path), expected)
+                call.assert_called_once_with(
+                    ["gh", "api", "--hostname", "github.com", "--method", "GET", a.ROOT + path],
+                    timeout=30, stderr=a.subprocess.DEVNULL)
+
+    def test_requires_named_protected_branch(self):
+        for fields in [dict(name="other", protected=True), dict(name=a.BRANCH, protected=False),
+                       dict(name=a.BRANCH, protected=1), {}]:
+            with patch.object(a, "get", return_value=dict(commit=dict(sha=REV), **fields)):
+                with self.assertRaises(ValueError):
+                    a.protected_tip()
+
+    def test_rejects_mismatched_enrollment(self):
+        document = dict(type="file", path="queue/repositories.json", encoding="base64",
+                        content=base64.b64encode(a.CONFIG.read_bytes() + b" ").decode())
+        with patch.object(a, "get", return_value=document) as get:
+            with self.assertRaises(ValueError):
+                a.enrolled_profiles(REV)
+            get.assert_called_once_with(f"/contents/queue/repositories.json?ref={REV}")
+
+    def test_job_attempt_must_be_integer_one_if_present(self):
+        self.setup_run()
+        for attempt in (True, 2, None, "1"):
+            self.job["run_attempt"] = attempt
+            with self.assertRaises(ValueError):
+                self.read()
+
     def test_collect_end_to_end(self):
         self.setup_run()
         target = f"{REV}:{KEY[0]}:42:{HEAD}"
@@ -154,7 +186,10 @@ class EvidenceTests(unittest.TestCase):
 
             def fetch(path):
                 if path == f"/branches/{a.BRANCH}":
-                    return {"commit": {"sha": REV}}
+                    return dict(name=a.BRANCH, protected=True, commit=dict(sha=REV))
+                if path == f"/contents/queue/repositories.json?ref={REV}":
+                    return dict(type="file", path="queue/repositories.json", encoding="base64",
+                                content=base64.encodebytes(a.CONFIG.read_bytes()).decode())
                 return self.get(path)
 
             with patch.object(a.sys, "argv", ["collector", "collect", "1", target]), \

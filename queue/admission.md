@@ -50,7 +50,11 @@ python3 -m scripts.dottius_admission collect "$EVENT_RUN_ID" "$TARGET"
 python3 -m scripts.dottius_admission collect "$SCHEDULE_RUN_ID" "$TARGET"
 ```
 
-The collector makes GET requests only. It checks the current protected tip,
+The collector makes GET requests only. Before recording evidence, it verifies
+the branch name and protection and compares local queue/repositories.json
+byte for byte with the file at that tip. It rechecks branch protection and
+the tip before finalizing a reservation. The operator remains responsible
+for running the reviewed collector code. The collector also checks
 host identity, workflow path and ID, trigger, successful first attempt, matching
 target job, scan and cleanup. Event runs also require the pinned sender and
 triggering bot and a matching repository and generation in the run name.

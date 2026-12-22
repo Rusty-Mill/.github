@@ -1,5 +1,6 @@
 """Collect reporting-only evidence from either observer into one private SQLite ledger."""
 import argparse
+import base64
 import json
 import os
 import re
@@ -106,10 +107,27 @@ def record(db, evidence, confirm):
 
 def get(path):
     raw = subprocess.check_output(
-        ["gh", "api", "--hostname", "github.com", "--method", "GET", "--allow-escape-sequences",
+        ["gh", "api", "--hostname", "github.com", "--method", "GET",
          ROOT + path], timeout=30, stderr=subprocess.DEVNULL)
     if path.endswith("/logs"):
         return raw.decode("utf-8", errors="replace")
+    return json.loads(raw, object_pairs_hook=unique_object)
+
+
+def protected_tip():
+    branch = get(f"/branches/{BRANCH}")
+    require(matches(branch, name=BRANCH, protected=True))
+    revision = branch["commit"]["sha"]
+    require(re.fullmatch("[0-9a-f]{40}", revision))
+    return revision
+
+
+def enrolled_profiles(revision):
+    path = "queue/repositories.json"
+    document = get(f"/contents/{path}?ref={revision}")
+    require(matches(document, type="file", path=path, encoding="base64"))
+    raw = CONFIG.read_bytes()
+    require(base64.b64decode(document["content"].replace("\n", ""), validate=True) == raw)
     return json.loads(raw, object_pairs_hook=unique_object)
 
 
@@ -131,10 +149,12 @@ def evidence(get, run_id, revision, name, key):
         expected = f"queue ({name})"
         required_steps = ("Mint token limited to the enrolled target", SCAN, CLEANUP)
     jobs = get(path + "/attempts/1/jobs?per_page=100")
-    require(len(jobs["jobs"]) == jobs["total_count"] <= 100)
+    require(isinstance(jobs["jobs"], list) and len(jobs["jobs"]) <= 100
+            and matches(jobs, total_count=len(jobs["jobs"])))
     job, = [j for j in jobs["jobs"] if j["name"] == expected]
     require(matches(job, run_id=run_id, head_sha=revision, status="completed", conclusion="success")
-            and job.get("run_attempt", 1) == 1 and type(job["id"]) is int and job["id"] > 0)
+            and ("run_attempt" not in job or matches(job, run_attempt=1))
+            and type(job["id"]) is int and job["id"] > 0)
     steps = [s for s in job["steps"] if s["name"] in required_steps]
     require(tuple(s["name"] for s in steps) == required_steps
             and all(matches(s, status="completed", conclusion="success") for s in steps))
@@ -158,15 +178,15 @@ def main():
     with closing(ledger(DIRECTORY, initialize=args.command == "init")) as db:
         if args.command == "init":
             return
-        revision = get(f"/branches/{BRANCH}")["commit"]["sha"]
-        require(args.run_id > 0 and re.fullmatch("[0-9a-f]{40}", revision))
-        profiles = json.loads(CONFIG.read_text(), object_pairs_hook=unique_object)
+        require(args.run_id > 0)
+        revision = protected_tip()
+        profiles = enrolled_profiles(revision)
         env = dict(GITHUB_SHA=revision, ADMISSION_MODE="report", ADMISSION_TARGET=args.target)
         (name, profile, target), = [(name, p, t) for name, p in profiles.items()
                                     if (t := report_target(env, p))]
         key = (profile["id"], *target)
         row, confirm = evidence(get, args.run_id, revision, name, key)
-        decision = record(db, row, lambda: confirm() and get(f"/branches/{BRANCH}")["commit"]["sha"] == revision)
+        decision = record(db, row, lambda: confirm() and protected_tip() == revision)
         print(json.dumps(dict(report_only=True, run=args.run_id, key=key, decision=decision)))
         if decision == "reconcile":
             return 1
