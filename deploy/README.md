@@ -30,9 +30,15 @@ Python services are needed. No unit is installed by checking out this tree.
    shared SELinux labeling. Persist it across restarts and protect it from
    rollback. Both processes can modify this state. Do not use a network
    filesystem. Keep the checkout, container engine socket and keys outside it.
-3. Use Podman secrets in this account with an encrypted secret backend.
-   Provision dottius-webhook from at least 32 random alphanumeric bytes
-   with no trailing newline and dottius-dispatcher from the dedicated App
+3. Use rootless Podman secrets under the dedicated dottius account.
+   The file driver (`--driver=file`) is permitted. It protects access with
+   file permissions and provides no encryption at rest. TPM sealing, GPG
+   and an offline recovery device are optional. Keep the account home
+   private (0700) and restrict access to the secret store and any backups.
+   Anyone who can read the store can recover the credentials.
+   After separate authorization, provision dottius-webhook from at least
+   32 random alphanumeric bytes with no trailing newline and
+   dottius-dispatcher from the dedicated App
    private key (App 6312250, installation 195236441). Pass values only
    through secure input, never chat, command arguments, logs or repository
    files. The receiver sees only webhook.secret. The worker sees only
@@ -100,5 +106,12 @@ Verify both generated launch commands use the same literal
 Reject any mismatch or incomplete output. Inspect for one pod, separate secrets, the shared
 inbox and loopback-only port. Copy worker.conf.example outside the checkout
 and populate the nonsecret fields only after confirming the trusted values.
-Do not generate a new key until the encrypted destination on Hive is ready.
+
+Before provisioning real credentials, reconfirm the approved manifest and
+image ID under dottius. Test the selected driver with disposable synthetic
+values and unique test names in network-disabled containers. Verify each
+UID can read only its intended 0400 secret mount and the other secret is
+absent. Check again after recreating the test containers. Remove the test
+containers and test secrets. Do not print values or use production names.
+Credential provisioning and production startup require separate approval.
 Never place the dispatcher key on the public receiver or in a build context.
