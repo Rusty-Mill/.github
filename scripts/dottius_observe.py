@@ -1,7 +1,9 @@
 """Validate the host event before minting a target token. Explicitly verify cleanup."""
+import http.client
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from scripts.dottius_dispatcher import EVENT, HOST, positive
@@ -31,12 +33,34 @@ def validate(event, env, profiles):
     return name
 
 
+def cleanup_status(method, path, token, attempt):
+    # Only log fixed fields. Response bodies and exception text may contain secrets.
+    try:
+        status, _ = request(method, path, token, status_only=True)
+    except (OSError, http.client.HTTPException):
+        status = None
+    except Exception:
+        print(f"cleanup method={method} attempt={attempt} result=internal_error", flush=True)
+        raise ValueError("Cleanup failed") from None
+    if type(status) is not int or not 100 <= status <= 599:
+        print(f"cleanup method={method} attempt={attempt} result=transport_error", flush=True)
+        return None
+    print(f"cleanup method={method} attempt={attempt} status={status}", flush=True)
+    return status
+
+
 def revoke(token):
     require(bool(token))
-    status, _ = request("DELETE", "/installation/token", token)
-    require(status == 204)
-    status, _ = request("GET", "/installation/repositories", token)
-    require(status == 401)
+    # Never repeat an ambiguous DELETE or accept a 401 without a confirmed 204.
+    require(cleanup_status("DELETE", "/installation/token", token, 1) == 204)
+    for attempt, delay in enumerate((0, 1, 2), start=1):
+        if delay:
+            time.sleep(delay)
+        status = cleanup_status("GET", "/installation/repositories", token, attempt)
+        if status == 401:
+            return
+        require(status in (None, 200, 502, 503, 504))
+    raise ValueError("Revocation verification exhausted")
 
 
 def main():

@@ -1,3 +1,4 @@
+import io
 import json
 import unittest
 from pathlib import Path
@@ -45,15 +46,51 @@ class ObserveTests(unittest.TestCase):
     def test_revoke(self, request):
         request.side_effect = [(204, None), (401, None)]
         observe.revoke("fake")
-        self.assertEqual(request.call_args_list, [call("DELETE", "/installation/token", "fake"),
-                                                  call("GET", "/installation/repositories", "fake")])
+        self.assertEqual(request.call_args_list, [call("DELETE", "/installation/token", "fake", status_only=True),
+                                                  call("GET", "/installation/repositories", "fake", status_only=True)])
+
+    @patch.object(observe.time, "sleep")
+    @patch.object(observe, "request")
+    def test_uncertain_cleanup(self, request, sleep):
+        for codes in ((500,), (401,), (204, 403), (204, 429), (204, 500),
+                      (204, 200, 200, 200), (204, 502, 503, 504)):
+            request.reset_mock()
+            request.side_effect = [(code, None) for code in codes]
+            with self.subTest(codes=codes), self.assertRaises(ValueError):
+                observe.revoke("fake")
+            self.assertEqual(request.call_count, len(codes))
+
+    @patch.object(observe.time, "sleep")
+    @patch.object(observe, "request")
+    def test_delayed_verification(self, request, sleep):
+        request.side_effect = [(204, None), (200, None), TimeoutError(), (401, None)]
+        observe.revoke("fake")
+        self.assertEqual([c.args[0] for c in request.call_args_list], ["DELETE", "GET", "GET", "GET"])
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
 
     @patch.object(observe, "request")
-    def test_uncertain_cleanup(self, request):
-        for codes in ((500,), (204, 200), (204, 403), (204, 500)):
-            request.side_effect = [(code, None) for code in codes]
-            with self.assertRaises(ValueError):
-                observe.revoke("fake")
+    def test_ambiguous_delete_never_retried(self, request):
+        request.side_effect = [TimeoutError("sensitive"), (401, None)]
+        with patch("sys.stdout", new_callable=io.StringIO) as log, self.assertRaises(ValueError):
+            observe.revoke("sensitive")
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(log.getvalue(), "cleanup method=DELETE attempt=1 result=transport_error\n")
+
+    @patch.object(observe, "request")
+    def test_no_sensitive_diagnostics(self, request):
+        request.side_effect = [(204, "sensitive"), ValueError("sensitive")]
+        with patch("sys.stdout", new_callable=io.StringIO) as log, self.assertRaises(ValueError):
+            observe.revoke("sensitive")
+        self.assertEqual(log.getvalue(), "cleanup method=DELETE attempt=1 status=204\n"
+                                        "cleanup method=GET attempt=1 result=internal_error\n")
+
+    @patch("scripts.dottius_transport.http.client.HTTPSConnection")
+    def test_status_only_skips_response_body(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 200
+        self.assertEqual(observe.request("GET", "/installation/repositories", "fake",
+                                         status_only=True), (200, None))
+        response.read.assert_not_called()
 
     def test_workflow_contract(self):
         workflow = (observe.CONFIG.parents[1] / WORKFLOW).read_text()
