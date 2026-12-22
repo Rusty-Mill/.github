@@ -146,13 +146,24 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.read()
 
-    def test_cli_get_compatible_with_older_gh(self):
-        for path, data, expected in [("/actions/jobs/101/logs", b"line\r\n", "line\r\n"),
-                                     ("/actions/runs/1", b'{"id":1}', {"id": 1})]:
-            with patch.object(a.subprocess, "check_output", return_value=data) as call:
-                self.assertEqual(a.get(path), expected)
-                call.assert_called_once_with(
-                    ["gh", "api", "--hostname", "github.com", "--method", "GET", a.ROOT + path],
+    def test_cli_json_get_never_allows_escape_sequences(self):
+        with patch.object(a.subprocess, "check_output", return_value=b'{"id":1}') as call:
+            self.assertEqual(a.get("/actions/runs/1"), {"id": 1})
+            call.assert_called_once_with(
+                ["gh", "api", "--hostname", "github.com", "--method", "GET", a.ROOT + "/actions/runs/1"],
+                timeout=30, stderr=a.subprocess.DEVNULL)
+
+    def test_cli_captured_logs_on_legacy_and_current_clients(self):
+        path = "/actions/jobs/101/logs"
+        data = b"\x1b[32mline\r\n"
+        for help_text, flags in [(b"--method GET", []),
+                                 (b"  --allow-escape-sequences  Allow", ["--allow-escape-sequences"])]:
+            with patch.object(a.subprocess, "check_output", side_effect=[help_text, data]) as call:
+                self.assertEqual(a.get(path), data.decode())
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual(call.call_args_list[0].args[0], ["gh", "api", "--help"])
+                call.assert_called_with(
+                    ["gh", "api", "--hostname", "github.com", "--method", "GET", *flags, a.ROOT + path],
                     timeout=30, stderr=a.subprocess.DEVNULL)
 
     def test_requires_named_protected_branch(self):

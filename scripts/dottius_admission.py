@@ -106,9 +106,13 @@ def record(db, evidence, confirm):
 
 
 def get(path):
-    raw = subprocess.check_output(
-        ["gh", "api", "--hostname", "github.com", "--method", "GET",
-         ROOT + path], timeout=30, stderr=subprocess.DEVNULL)
+    command = ["gh", "api", "--hostname", "github.com", "--method", "GET"]
+    if path.endswith("/logs"):
+        # Recent gh guards even piped text containing ANSI. Never display raw logs.
+        help_text = subprocess.check_output(["gh", "api", "--help"], timeout=10, stderr=subprocess.DEVNULL)
+        if b"--allow-escape-sequences" in help_text.split():
+            command.append("--allow-escape-sequences")
+    raw = subprocess.check_output(command + [ROOT + path], timeout=30, stderr=subprocess.DEVNULL)
     if path.endswith("/logs"):
         return raw.decode("utf-8", errors="replace")
     return json.loads(raw, object_pairs_hook=unique_object)
