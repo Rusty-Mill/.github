@@ -15,7 +15,7 @@ jobs:
       github.ref == 'refs/heads/add-profile-readme' &&
       github.ref_name == github.event.repository.default_branch &&
       vars.DOTTIUS_ORG_QUEUE_ENABLED == 'false' &&
-      (vars.DOTTIUS_APP_QUEUE == 'observe' || vars.DOTTIUS_APP_QUEUE == 'enqueue')
+      vars.DOTTIUS_APP_QUEUE == 'observe'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -49,18 +49,12 @@ jobs:
       contents: read
     env:
       TARGET_REPO: ${{ matrix.target }}
-      QUEUE_MODE: ${{ vars.DOTTIUS_APP_QUEUE }}
+      QUEUE_MODE: observe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Limit access to the approved host revision
-        id: policy
-        env:
-          POLICY_GRANT: ${{ secrets.DOTTIUS_GITHUB_POLICY_GRANT }}
-        run: python3 scripts/dottius_queue.py permissions >> "$GITHUB_OUTPUT"
       - name: Mint token limited to the enrolled target
-        if: steps.policy.outputs.access == 'read' || steps.policy.outputs.access == 'write'
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
         with:
@@ -70,13 +64,21 @@ jobs:
           repositories: ${{ matrix.target }}
           permission-actions: read
           permission-checks: read
-          permission-contents: ${{ steps.policy.outputs.access }}
-          permission-pull-requests: ${{ steps.policy.outputs.access }}
-          permission-merge-queues: ${{ steps.policy.outputs.access }}
-      - name: Verify scope and scan open PRs
+          permission-contents: read
+          permission-pull-requests: read
+          permission-merge-queues: read
+          skip-token-revoke: true
+      - name: Scan enrolled repository
+        if: steps.app.outputs.token != ''
         env:
-          POLICY_GRANT: ${{ secrets.DOTTIUS_GITHUB_POLICY_GRANT }}
+          ADMISSION_MODE: ${{ vars.DOTTIUS_ADMISSION_MODE }}
+          ADMISSION_TARGET: ${{ vars.DOTTIUS_ADMISSION_TARGET }}
           GH_TOKEN: ${{ steps.app.outputs.token }}
           INSTALLATION_ID: ${{ steps.app.outputs.installation-id }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
         run: python3 scripts/dottius_queue.py scan
+      - name: Revoke and verify target token
+        if: always() && steps.app.outputs.token != ''
+        env:
+          TARGET_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 -m scripts.dottius_observe revoke

@@ -1,5 +1,4 @@
-"""Scheduled, exact-head GitHub App queue admission."""
-import hashlib
+"""Read-only GitHub App preflight and admission reporting."""
 import json
 import os
 import re
@@ -23,11 +22,6 @@ READ_QUERY = """query($name:String!,$number:Int!) {
    labels(first:1) { totalCount }
    reviewThreads(first:100) { pageInfo { hasNextPage } nodes { isResolved } }
    isMergeQueueEnabled isInMergeQueue reviewDecision autoMergeRequest { enabledAt } }
- }
-}"""
-ENQUEUE_QUERY = """mutation($id:ID!,$head:GitObjectID!) {
- enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head,jump:false}) {
-  mergeQueueEntry { id }
  }
 }"""
 
@@ -57,7 +51,7 @@ def read_inputs(env, profiles):
     head = env.get("REVIEWED_HEAD", "")
     require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}", name)
             and name in profiles and name.lower() != ".github", "Target not enrolled.")
-    require(mode in {"verify_installation", "preflight", "enqueue"}, "Invalid mode.")
+    require(mode in {"verify_installation", "preflight"}, "Invalid mode.")
     if mode == "verify_installation":
         require(not number and not head, "Unexpected PR inputs.")
     else:
@@ -279,26 +273,11 @@ def execute(call, env, profiles):
     verify_scope(call, name, profile, env)
     if mode == "verify_installation":
         return {"mode": mode, "repository": f"{OWNER}/{name}", "installation": INSTALLATION_ID}
-    node, tip, review = preflight(call, name, number, head, profile)
+    _, tip, review = preflight(call, name, number, head, profile)
     receipt = {"mode": mode, "repository": f"{OWNER}/{name}", "pr": int(number), "head": head,
                "default_branch_sha": tip,
                "installation": INSTALLATION_ID, "app": APP_SLUG, "review": review}
-    if mode == "preflight":
-        return receipt
-    # No retry: even a failed or missing acknowledgement may mean GitHub accepted the mutation.
-    try:
-        response = call("graphql", "-f", f"id={node}", "-f", f"head={head}", "-f", f"query={ENQUEUE_QUERY}")
-        entry = ((response.get("data") or {}).get("enqueuePullRequest") or {}).get("mergeQueueEntry") or {}
-        require(not response.get("errors") and isinstance(entry.get("id"), str) and entry["id"], "No native receipt.")
-    except Exception:
-        raise UnknownAdmission("Enqueue acknowledgement unknown; reconcile native queue before any new dispatch. Do not retry.") from None
-    receipt["queue_entry"] = entry["id"]
-    receipt["protected_merge_group"] = "UNVERIFIED"
     return receipt
-
-
-class UnknownAdmission(Exception):
-    """Stop this run on ambiguous mutation results."""
 
 
 BLOCK = re.compile(r"(?im)(?:^\s*(?:[-*>#]\s*)*(?:/|\[)?(?:hold|blocked|depends[- ]on|dependency|dependencies|do not (?:merge|queue)|dnm|wip)\b|\[(?:hold|blocked|dnm|wip)\])")
@@ -351,29 +330,36 @@ def github_clearance(call, repo, number, head):
     raise Refused("No trusted independent review on this head.")
 
 
-def scheduled_mode(env):
-    mode = env["QUEUE_MODE"]
-    require(mode in {"observe", "enqueue"}, "Queue disabled.")
-    sha = env.get("GITHUB_SHA", "")
-    if (mode == "enqueue" and re.fullmatch(r"[a-f0-9]{40}", sha)
-            and env.get("POLICY_GRANT") == "github-pr-v1:" + sha):
-        return "enqueue"
-    return "observe"
+def report_target(env, profile):
+    # Controls are never read from webhook payloads or PR text.
+    if env.get("ADMISSION_MODE") != "report":
+        return None
+    target = re.fullmatch(r"([0-9a-f]{40}):([1-9][0-9]*):([1-9][0-9]{0,8}):([0-9a-f]{40})",
+                          env.get("ADMISSION_TARGET", ""))
+    if not target or target[1] != env.get("GITHUB_SHA") or target[2] != str(profile["id"]):
+        return None
+    return int(target[3]), target[4]
 
 
 def scan(call, env, profiles):
-    event_scan = env.get("GITHUB_EVENT_NAME") == "repository_dispatch"
-    if event_scan:
-        require(env["QUEUE_MODE"] == "observe", "Event scans are read-only.")
-    mode = scheduled_mode(env)
-    if mode != env["QUEUE_MODE"]:
-        print("No matching GitHub policy grant. Read-only scan.", flush=True)
+    trigger = env.get("GITHUB_EVENT_NAME")
+    require(trigger in ("schedule", "repository_dispatch") and env["QUEUE_MODE"] == "observe",
+            "Scans require an observation trigger and observe mode.")
+    event_scan = trigger == "repository_dispatch"
     name = env["TARGET_REPO"]
     execute(call, dict(env, MODE="verify_installation"), profiles)
     path = f"repos/{OWNER}/{name}/pulls?state=open&sort=created&direction=asc&per_page=100"
     candidates = call(path)
     require(isinstance(candidates, list) and len(candidates) < 100, "Incomplete PR list.")
+    target = report_target(env, profiles[name])
+    verdict = "absent"
+    seen = set()
     for pr in candidates:
+        require(type(pr["number"]) is int and pr["number"] not in seen, "Invalid PR list.")
+        seen.add(pr["number"])
+        selected = target == (pr["number"], pr["head"]["sha"])
+        if selected:
+            verdict = "blocked"
         if pr["draft"] or pr["base"]["ref"] != profiles[name]["default_branch"]:
             continue
         number = str(pr["number"])
@@ -381,15 +367,21 @@ def scan(call, env, profiles):
         try:
             receipt = execute(call, params, profiles)
             print(json.dumps(receipt), flush=True)
-            if mode == "enqueue":
-                receipt = execute(call, dict(params, MODE="enqueue"), profiles)
-                receipt["policy_revision"] = env["GITHUB_SHA"]
-                print(json.dumps(receipt), flush=True)
+            if selected:
+                # Repeat all checks, including holds and base, before reporting.
+                fresh = execute(call, params, profiles)
+                require(fresh == receipt, "Preflight evidence changed.")
+                verdict = "eligible"
         except Refused as error:
             # A successful event run releases durable work. An API failure must preserve it.
             if event_scan and isinstance(error, EvidenceUnavailable):
                 raise
+            if selected and isinstance(error, EvidenceUnavailable):
+                verdict = "incomplete"
             print(json.dumps({"pr": int(number), "blocked": str(error)}))
+    if target:
+        number, head = target
+        print(f"dottius-report-v1 {profiles[name]['id']} {number} {head} {verdict}", flush=True)
 
 
 def check_history(call, env):
@@ -416,23 +408,14 @@ def check_history(call, env):
 
 
 def manual(call, env, profiles, command):
-    _, mode, _, _, _ = read_inputs(env, profiles)
+    read_inputs(env, profiles)
     confirmed = env.get("ELIGIBILITY_CONFIRMED")
     refs = [env.get(k, "") for k in ("REVIEW_EVIDENCE", "AUTHORIZATION_EVIDENCE")]
-    if mode == "enqueue":
-        require(confirmed == "true" and all(0 < len(r) <= 512 and r.isprintable() and r.strip() == r for r in refs),
-                "Operator confirmation and both evidence references required.")
-    else:
-        require(confirmed == "false" and not any(refs), "Read-only mode accepts no authorization inputs.")
+    require(confirmed in (None, "false") and not any(refs), "Read-only mode accepts no authorization inputs.")
     if command == "validate":
         return
     require(command == "execute", "Invalid manual command.")
-    receipt = execute(call, env, profiles)
-    receipt["operator_confirmation"] = confirmed == "true"
-    if mode == "enqueue":
-        for key, ref in zip(("review", "authorization"), refs):
-            receipt[key + "_reference_sha256"] = hashlib.sha256(ref.encode()).hexdigest()
-    print(json.dumps(receipt, sort_keys=True))
+    print(json.dumps(execute(call, env, profiles)), flush=True)
 
 
 def main():
@@ -447,13 +430,11 @@ def main():
             print("targets=" + json.dumps(sorted(profiles)))
         elif sys.argv[1:] == ["history"]:
             check_history(api, os.environ)
-        elif sys.argv[1:] == ["permissions"]:
-            print("access=" + ("write" if scheduled_mode(os.environ) == "enqueue" else "read"))
         elif sys.argv[1:] == ["scan"]:
             scan(api, os.environ, profiles)
         else:
             raise Refused("Invalid command.")
-    except (Refused, UnknownAdmission) as error:
+    except Refused as error:
         print(str(error), file=sys.stderr)
         return 1
     except (KeyError, AttributeError, TypeError, ValueError, OSError, subprocess.TimeoutExpired):

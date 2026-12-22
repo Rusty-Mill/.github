@@ -10,26 +10,16 @@ on:
         required: true
         type: string
       mode:
-        description: Read-only by default; enqueue requires protected owner approval
+        description: Read-only operation
         type: choice
         default: preflight
-        options: [preflight, verify_installation, enqueue]
+        options: [preflight, verify_installation]
       pr_number:
         description: PR number (blank for installation verification)
         type: string
       reviewed_head:
         description: Full independently reviewed SHA (blank for installation verification)
         type: string
-      review_evidence:
-        description: Exact-head review evidence reference (no secrets)
-        type: string
-      authorization_evidence:
-        description: Owner authorization reference (no secrets)
-        type: string
-      eligibility_confirmed:
-        description: Operator verified current review, authorization, holds and dependencies
-        type: boolean
-        default: false
 
 permissions: {}
 concurrency:
@@ -49,9 +39,6 @@ jobs:
       MODE: ${{ inputs.mode }}
       PR_NUMBER: ${{ inputs.pr_number }}
       REVIEWED_HEAD: ${{ inputs.reviewed_head }}
-      REVIEW_EVIDENCE: ${{ inputs.review_evidence }}
-      AUTHORIZATION_EVIDENCE: ${{ inputs.authorization_evidence }}
-      ELIGIBILITY_CONFIRMED: ${{ inputs.eligibility_confirmed }}
     steps:
       - name: Checkout trusted host revision only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -70,9 +57,9 @@ jobs:
           repositories: ${{ inputs.repository }}
           permission-actions: read
           permission-checks: read
-          permission-contents: ${{ inputs.mode == 'enqueue' && 'write' || 'read' }}
-          permission-pull-requests: ${{ inputs.mode == 'enqueue' && 'write' || 'read' }}
-          permission-merge-queues: ${{ inputs.mode == 'enqueue' && 'write' || 'read' }}
+          permission-contents: read
+          permission-pull-requests: read
+          permission-merge-queues: read
       - name: Verify scope and execute the requested mode
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

@@ -1,4 +1,5 @@
 import copy
+import io
 import json
 import importlib.util
 import unittest
@@ -20,7 +21,7 @@ PROFILE = {"id": 10, "default_branch": "trunk", "ruleset_id": 20,
 PROFILES = {NAME: PROFILE}
 RULES = [{"type": "merge_queue", "parameters": {"merge_method": "MERGE"}},
          {"type": "required_status_checks", "parameters": {"required_status_checks": PROFILE["required_checks"]}}]
-ENV = {"TARGET_REPO": NAME, "MODE": "enqueue", "PR_NUMBER": "42", "REVIEWED_HEAD": HEAD,
+ENV = {"TARGET_REPO": NAME, "MODE": "preflight", "PR_NUMBER": "42", "REVIEWED_HEAD": HEAD,
        "INSTALLATION_ID": q.INSTALLATION_ID, "APP_SLUG": q.APP_SLUG}
 
 
@@ -93,7 +94,7 @@ class Fake:
             key = "jobs"
         elif path in (f"repos/{FULL}/contents/{WORKFLOW}?ref={HEAD}", f"repos/{FULL}/contents/{WORKFLOW}?ref={BASE}"):
             key = "file"
-        elif path == "graphql" and any(q.ENQUEUE_QUERY in a for a in args):
+        elif path == "graphql" and any("mutation" in a for a in args):
             self.mutations += 1
             key = "mutation"
             assert f"head={HEAD}" in args and "id=PR_42" in args
@@ -108,19 +109,20 @@ class QueueTests(unittest.TestCase):
     def test_generalized_target(self):
         f = Fake()
         receipt = q.execute(f, ENV, PROFILES)
-        self.assertEqual(receipt["queue_entry"], "ENTRY")
-        self.assertEqual(receipt["protected_merge_group"], "UNVERIFIED")
-        self.assertEqual(f.mutations, 1)
+        self.assertEqual(receipt["head"], HEAD)
+        self.assertNotIn("queue_entry", receipt)
+        self.assertEqual(f.mutations, 0)
 
-    def test_live_workflow_drift_blocks_both_modes(self):
+    def test_live_workflow_drift_blocks_preflight_and_report(self):
         # The PR and its CI run still report the same historical base (#545).
-        for mode in ("preflight", "enqueue"):
-            with self.subTest(mode=mode):
-                f = Fake()
-                f.data["tip_file"] = dict(f.data["file"], sha="e" * 40)
-                with self.assertRaisesRegex(q.Refused, "Workflow definition"):
-                    q.execute(f, dict(ENV, MODE=mode), PROFILES)
-                self.assertEqual(f.mutations, 0)
+        f = Fake()
+        f.data["tip_file"] = dict(f.data["file"], sha="e" * 40)
+        with self.assertRaisesRegex(q.Refused, "Workflow definition"):
+            q.execute(f, ENV, PROFILES)
+        with patch("sys.stdout", new_callable=io.StringIO) as log:
+            q.scan(f, self.report_env(), PROFILES)
+        self.assertIn(f"dottius-report-v1 10 42 {HEAD} blocked", log.getvalue())
+        self.assertEqual(f.mutations, 0)
 
     def test_refreshing_pin_does_not_admit_old_ci(self):
         f = Fake()
@@ -247,14 +249,11 @@ class QueueTests(unittest.TestCase):
                 q.execute(f, ENV, PROFILES)
             self.assertEqual(f.mutations, 0)
 
-    def test_unknown_acknowledgement_never_retries(self):
+    def test_no_writer(self):
         f = Fake()
-        f.data["mutation"] = {"errors": [{"message": "lost"}]}
-        with self.assertRaisesRegex(q.UnknownAdmission, "Do not retry"):
-            q.execute(f, ENV, PROFILES)
-        self.assertEqual(f.mutations, 1)
-
-
+        with self.assertRaises(q.Refused):
+            q.execute(f, dict(ENV, MODE="enqueue"), PROFILES)
+        self.assertFalse(f.calls)
 
     def test_scheduled_failure_stops_following_run(self):
         def history(path):
@@ -299,16 +298,14 @@ class QueueTests(unittest.TestCase):
             q.check_history(lambda _: {"total_count": 2, "workflow_runs": rows},
                             {"GITHUB_RUN_ID": "103", "GITHUB_RUN_NUMBER": "3"})
 
-    def test_manual_canary(self):
+    def test_manual_canary_cannot_write(self):
         f = Fake()
-        env = dict(ENV, ELIGIBILITY_CONFIRMED="true", REVIEW_EVIDENCE="review", AUTHORIZATION_EVIDENCE="decision")
-        for key in ("ELIGIBILITY_CONFIRMED", "REVIEW_EVIDENCE", "AUTHORIZATION_EVIDENCE"):
+        env = dict(ENV, MODE="enqueue", ELIGIBILITY_CONFIRMED="true",
+                   REVIEW_EVIDENCE="review", AUTHORIZATION_EVIDENCE="decision")
+        for command in ("validate", "execute"):
             with self.assertRaises(q.Refused):
-                q.manual(f, dict(env, **{key: ""}), PROFILES, "execute")
-        q.manual(f, env, PROFILES, "validate")
-        self.assertEqual(f.calls, [])
-        q.manual(f, env, PROFILES, "execute")
-        self.assertEqual(f.mutations, 1)
+                q.manual(f, env, PROFILES, command)
+        self.assertFalse(f.calls)
 
     def scan_exit(self, case, event="repository_dispatch"):
         fake = Fake()
@@ -415,27 +412,40 @@ class QueueTests(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertEqual(self.scan_exit(case, "schedule"), 0)
 
-    def test_automatic_scan(self):
-        for mode, count in (("observe", 0), ("enqueue", 1)):
-            f = Fake()
-            env = {k: ENV[k] for k in ("INSTALLATION_ID", "APP_SLUG", "TARGET_REPO")}
-            q.scan(f, dict(env, QUEUE_MODE=mode, GITHUB_SHA=TIP, POLICY_GRANT="github-pr-v1:" + TIP), PROFILES)
-            self.assertEqual(f.mutations, count)
+    def report_env(self, trigger="schedule"):
+        return dict(INSTALLATION_ID=q.INSTALLATION_ID, APP_SLUG=q.APP_SLUG, TARGET_REPO=NAME,
+                    GITHUB_EVENT_NAME=trigger, QUEUE_MODE="observe", GITHUB_SHA=TIP,
+                    ADMISSION_MODE="report", ADMISSION_TARGET=f"{TIP}:10:42:{HEAD}",
+                    POLICY_GRANT="github-pr-v1:" + TIP)
 
-    def test_clean_pr_without_current_grant_is_read_only(self):
-        for grant in (None, "", "github-pr-v1:" + BASE, "other:" + TIP):
+    def test_both_triggers_are_read_only_even_with_matching_old_grant(self):
+        for trigger in ("schedule", "repository_dispatch"):
             f = Fake()
-            env = {k: ENV[k] for k in ("INSTALLATION_ID", "APP_SLUG", "TARGET_REPO")}
-            env.update(QUEUE_MODE="enqueue", GITHUB_SHA=TIP)
-            if grant is not None:
-                env["POLICY_GRANT"] = grant
-            self.assertEqual(q.scheduled_mode(env), "observe")
-            q.scan(f, env, PROFILES)
+            env = self.report_env(trigger)
+            with patch("sys.stdout", new_callable=io.StringIO) as log:
+                q.scan(f, env, PROFILES)
+            self.assertIn(f"dottius-report-v1 10 42 {HEAD} eligible", log.getvalue())
+            with self.assertRaises(q.Refused):
+                q.scan(f, dict(env, QUEUE_MODE="enqueue"), PROFILES)
             self.assertEqual(f.mutations, 0)
+
+    def test_independent_report_controls(self):
+        for changes in ({"ADMISSION_MODE": ""}, {"ADMISSION_MODE": "enqueue"},
+                        {"ADMISSION_TARGET": ""}, {"ADMISSION_TARGET": f"{BASE}:10:42:{HEAD}"},
+                        {"ADMISSION_TARGET": f"{TIP}:11:42:{HEAD}"}, {"ADMISSION_TARGET": "*"}):
+            f = Fake()
+            with patch("sys.stdout", new_callable=io.StringIO) as log:
+                q.scan(f, dict(self.report_env(), **changes), PROFILES)
+            self.assertNotIn("dottius-report-v1", log.getvalue())
+            self.assertIn("preflight", log.getvalue())
+            self.assertEqual(f.mutations, 0)
+        for scope in (f"{TIP}:10:43:{HEAD}", f"{TIP}:10:42:{BASE}"):
+            with patch("sys.stdout", new_callable=io.StringIO) as log:
+                q.scan(Fake(), dict(self.report_env(), ADMISSION_TARGET=scope), PROFILES)
+            self.assertIn(" absent", log.getvalue())
 
     def test_hold_added_after_clean_preflight(self):
         f = Fake()
-        env = {k: ENV[k] for k in ("INSTALLATION_ID", "APP_SLUG", "TARGET_REPO")}
         reads = 0
 
         def change(path, *args):
@@ -447,7 +457,9 @@ class QueueTests(unittest.TestCase):
                     f.data["state"]["data"]["repository"]["pullRequest"]["labels"]["totalCount"] = 1
             return f(path, *args)
 
-        q.scan(change, dict(env, QUEUE_MODE="enqueue", GITHUB_SHA=TIP, POLICY_GRANT="github-pr-v1:" + TIP), PROFILES)
+        with patch("sys.stdout", new_callable=io.StringIO) as log:
+            q.scan(change, self.report_env(), PROFILES)
+        self.assertIn(f"dottius-report-v1 10 42 {HEAD} blocked", log.getvalue())
         self.assertEqual(reads, 2)
         self.assertEqual(f.mutations, 0)
 
