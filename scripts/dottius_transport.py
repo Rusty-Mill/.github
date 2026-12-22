@@ -22,7 +22,7 @@ def require(ok):
         raise ValueError("Unverified GitHub evidence")
 
 
-def request(method, path, bearer, body=None):
+def request(method, path, bearer, body=None, *, status_only=False):
     # Fixed origin. Never follow redirects or retry ambiguous POSTs.
     headers = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + bearer,
                "X-GitHub-Api-Version": "2026-03-10", "Content-Type": "application/json",
@@ -30,7 +30,7 @@ def request(method, path, bearer, body=None):
     with closing(http.client.HTTPSConnection("api.github.com", timeout=10)) as conn:
         conn.request(method, path, None if body is None else json.dumps(body).encode(), headers)
         response = conn.getresponse()
-        if response.status not in (200, 201):
+        if status_only or response.status not in (200, 201):
             return response.status, None
         raw = response.read(1048577)
         require(len(raw) <= 1048576)
