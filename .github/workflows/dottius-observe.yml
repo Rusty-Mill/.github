@@ -55,6 +55,8 @@ jobs:
         if: steps.app.outputs.token != ''
         env:
           TARGET_REPO: ${{ steps.validate.outputs.target }}
+          ADMISSION_MODE: ${{ vars.DOTTIUS_ADMISSION_MODE }}
+          ADMISSION_TARGET: ${{ vars.DOTTIUS_ADMISSION_TARGET }}
           GH_TOKEN: ${{ steps.app.outputs.token }}
           INSTALLATION_ID: ${{ steps.app.outputs.installation-id }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}

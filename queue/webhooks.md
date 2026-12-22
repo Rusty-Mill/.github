@@ -57,7 +57,7 @@ The scheduled scan covers missed events, oversized payloads and downtime.
 2. Send event type `dottius-observe-v1` with only numeric repository ID and
    generation. Use a separate host workflow. Pin sender ID, verify the current
    host default branch and registry, reject extra inputs and require observe
-   mode with the manual route off. Keep the scheduled workflow unchanged.
+   mode with the manual route off. Keep the schedule trigger separate.
    Its check_history reads schedule-only runs and requires consecutive run
    numbers. Adding a dispatch trigger there could leave a missing predecessor.
 3. Reuse the existing scanner with QUEUE_MODE fixed to observe, no grant and
@@ -82,6 +82,6 @@ the queue entry ID. Stop on uncertain results until reconciled. Preserve
 first-attempt checks, block prior queue activity or incomplete history and
 require native merge-group CI. A rerun cannot resolve an ambiguous write.
 
-The existing protected grant is bound to the host commit. Merging this change
-would make the old grant stale. Leave observe mode in place. Grant renewal
-and activation are separate decisions.
+The [reporting ledger](admission.md) exercises cross-trigger reservations
+without granting writes. The previous standing grant is unused. Leave the
+observer in observe mode and reconcile outstanding work before pin changes.
