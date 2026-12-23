@@ -1,0 +1,223 @@
+"""Single-use protected queue canary. No process entry point or credential discovery."""
+import hashlib
+import json
+import re
+import time
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+
+from scripts import dottius_admission as reports, dottius_queue as policy
+from scripts.dottius_dispatcher import positive
+from scripts.dottius_observe import revoke
+from scripts.dottius_transport import BRANCH, HOST_ID, ROOT, matches, request, require
+from scripts.dottius_webhook import unique_object
+
+# No production workflow or pod imports this package. Provision separately, once.
+SCHEMA = """
+CREATE TABLE canary(
+ slot INTEGER PRIMARY KEY CHECK(slot=1),
+ revision TEXT NOT NULL, registry TEXT NOT NULL, repo_id INTEGER NOT NULL, pr INTEGER NOT NULL,
+ head TEXT NOT NULL, report INTEGER NOT NULL, grant_id TEXT NOT NULL,
+ expires INTEGER NOT NULL, started INTEGER NOT NULL,
+ node TEXT, base TEXT, review TEXT, entry TEXT, revoked INTEGER, outcome TEXT,
+ FOREIGN KEY(report,repo_id,pr,head) REFERENCES reports(run_id,repo_id,pr,head)
+)
+"""
+MUTATION = """mutation($input:EnqueuePullRequestInput!) {
+ enqueuePullRequest(input:$input) { clientMutationId mergeQueueEntry { id } }
+}"""
+READ = dict(actions="read", checks="read", contents="read", pull_requests="read", merge_queues="read")
+WRITE = dict(merge_queues="write")
+SHA = re.compile("[0-9a-f]{40}")
+
+
+@dataclass(frozen=True)
+class Permit:
+    revision: str
+    registry: str
+    repo_id: int
+    pr: int
+    head: str
+    report: int
+    grant_id: str
+    expires: int
+
+
+def protected_authority(host_get, read_exclusive_grant):
+    """Bind an independently issued permit to current protected host state."""
+    def read():
+        grant = read_exclusive_grant()
+        require(type(grant) is Permit)
+        host = host_get(ROOT)
+        require(matches(host, id=HOST_ID, full_name=ROOT.removeprefix("/repos/"), default_branch=BRANCH))
+        for key, value in (("DOTTIUS_APP_QUEUE", "observe"), ("DOTTIUS_ORG_QUEUE_ENABLED", "false"),
+                           ("DOTTIUS_OBSERVE_REVISION", grant.revision)):
+            require(matches(host_get(f"{ROOT}/actions/variables/{key}"), name=key, value=value))
+        branch = host_get(f"{ROOT}/branches/{BRANCH}")
+        require(matches(branch, name=BRANCH, protected=True) and matches(branch["commit"], sha=grant.revision))
+        require(read_exclusive_grant() == grant)
+        return grant
+    return read
+
+
+def check(permit, authority):
+    # The independent protected authority must re-read the live controls each time.
+    require(type(permit) is Permit and SHA.fullmatch(permit.revision) and SHA.fullmatch(permit.head)
+            and re.fullmatch("[0-9a-f]{64}", permit.registry)
+            and all(positive(n) for n in (permit.repo_id, permit.pr, permit.report, permit.expires))
+            and re.fullmatch("[a-zA-Z0-9_-]{16,80}", permit.grant_id))
+    require(authority() == permit)
+    require(0 < permit.expires - time.time() <= 600)
+
+
+def profile_for(repo_id, pr, head, registry):
+    raw = policy.CONFIG.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == registry)
+    profiles = json.loads(raw, object_pairs_hook=unique_object)
+    name, = [k for k, v in profiles.items() if matches(v, id=repo_id)]
+    return policy.read_inputs(dict(MODE="preflight", TARGET_REPO=name,
+                                   PR_NUMBER=str(pr), REVIEWED_HEAD=head), profiles)
+
+
+@contextmanager
+def token(signer, name, repo_id, permissions):
+    status, doc = request("POST", f"/app/installations/{policy.INSTALLATION_ID}/access_tokens",
+                          signer(), {"repository_ids": [repo_id], "permissions": permissions})
+    bearer = doc["token"]
+    require(isinstance(bearer, str) and bearer.isascii() and bearer.isprintable() and bearer)
+    try:
+        repo, = doc["repositories"]
+        require(status == 201 and matches(repo, full_name=f"{policy.OWNER}/{name}", id=repo_id)
+                and doc["permissions"] in (permissions, dict(permissions, metadata="read")))
+        yield bearer
+    finally:
+        revoke(bearer)
+
+
+def reader(bearer, name, number):
+    def call(path, *fields):
+        if path == "graphql":
+            require(fields == ("-f", f"name={name}", "-F", f"number={number}",
+                               "-f", "query=" + policy.READ_QUERY))
+            status, doc = request("POST", "/graphql", bearer, {
+                "query": policy.READ_QUERY, "variables": {"name": name, "number": int(number)}})
+            require("errors" not in doc)
+        else:
+            require(not fields and (path == "/installation/repositories?per_page=2"
+                    or path.split("?")[0].split("/")[:3] == ["repos", policy.OWNER, name]))
+            status, doc = request("GET", "/" + path.lstrip("/"), bearer)
+        require(status == 200)
+        return doc
+    return call
+
+
+def reserve(db, p):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        require(not db.execute("SELECT 1 FROM reservations WHERE state='reserved'").fetchone())
+        require(db.execute("""SELECT state,verdict FROM reservations JOIN reports
+            USING(repo_id,pr,head,run_id) WHERE repo_id=? AND pr=? AND head=? AND run_id=?""",
+                           (p.repo_id, p.pr, p.head, p.report)).fetchall() == [("reported", "eligible")])
+        db.execute("""INSERT INTO canary(slot,revision,registry,repo_id,pr,head,report,grant_id,expires,started)
+                      VALUES(1,?,?,?,?,?,?,?,?,?)""", (p.revision, p.registry, p.repo_id, p.pr, p.head, p.report,
+                                                     p.grant_id, p.expires, int(time.time())))
+
+
+def update(db, clause, *values):
+    with db:
+        require(db.execute("UPDATE canary SET " + clause, values).rowcount == 1)
+
+
+def submit(permit=None, *, host_get=None, read_exclusive_grant=None, signer=None):
+    """Caller supplies a trusted authority and target App signer. No replay, even on failure."""
+    authority = protected_authority(host_get, read_exclusive_grant)
+    check(permit, authority)
+    p = permit
+    name, _, number, head, profile = profile_for(p.repo_id, p.pr, p.head, p.registry)
+    with closing(reports.ledger(reports.DIRECTORY)) as db:
+        reserve(db, p)
+        with token(signer, name, p.repo_id, READ) as read:
+            call = reader(read, name, number)
+            policy.verify_scope(call, name, profile, dict(INSTALLATION_ID=policy.INSTALLATION_ID,
+                                                         APP_SLUG=policy.APP_SLUG))
+            first = policy.preflight(call, name, number, head, profile)
+            node, base, review = first
+            update(db, "node=?,base=?,review=? WHERE slot=1 AND node IS NULL",
+                   node, base, json.dumps(review, sort_keys=True))
+            check(p, authority)
+            with token(signer, name, p.repo_id, WRITE) as write:
+                require(policy.preflight(call, name, number, head, profile) == first)
+                finished = time.monotonic()
+                check(p, authority)
+                require(time.monotonic() - finished <= 5)
+                payload = dict(pullRequestId=node, expectedHeadOid=head, clientMutationId=p.grant_id)
+                code, result = request("POST", "/graphql", write,
+                                       {"query": MUTATION, "variables": {"input": payload}})
+                require(code == 200 and "errors" not in result)
+                receipt = result["data"]["enqueuePullRequest"]
+                entry = receipt["mergeQueueEntry"]["id"]
+                require(matches(receipt, clientMutationId=p.grant_id)
+                        and re.fullmatch("[A-Za-z0-9_-]{1,256}", entry))
+                update(db, "entry=? WHERE slot=1 AND entry IS NULL", entry)
+        update(db, "revoked=? WHERE slot=1 AND entry=? AND revoked IS NULL", int(time.time()), entry)
+        return entry
+
+
+def group_gate(call, repo, profile, pin, sha, pr, started):
+    from datetime import datetime
+    from urllib.parse import urlencode
+    query = urlencode(dict(check_name=pin["context"], filter="latest", per_page=2))
+    checks = call(f"{repo}/commits/{sha}/check-runs?{query}")
+    check_run, = checks["check_runs"]
+    success = dict(status="completed", conclusion="success", head_sha=sha)
+    require(matches(checks, total_count=1) and matches(check_run, name=pin["context"], **success)
+            and matches(check_run["app"], id=pin["integration_id"]) and positive(check_run["id"]))
+    link = re.fullmatch("https://github.com/" + re.escape(repo[6:]) +
+                        r"/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)", check_run["details_url"])
+    require(link)
+    run_id, job_id = map(int, link.groups())
+    path = f"{repo}/actions/runs/{run_id}"
+    run = call(path)
+    branch = f"gh-readonly-queue/{profile['default_branch']}/pr-{pr}-"
+    require(matches(run, id=run_id, run_attempt=1, event="merge_group", workflow_id=pin["workflow_id"],
+                    path=pin["workflow_path"], check_suite_id=check_run["check_suite"]["id"], **success)
+            and positive(run["check_suite_id"]) and run["head_branch"].startswith(branch)
+            and all(matches(run[k], id=profile["id"]) for k in ("repository", "head_repository"))
+            and run["created_at"].endswith("Z")
+            and datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).timestamp() >= started)
+    batch = call(path + "/attempts/1/jobs?per_page=100")
+    jobs = batch["jobs"]
+    require(isinstance(jobs, list) and len(jobs) <= 100 and matches(batch, total_count=len(jobs)))
+    job, = [item for item in jobs if matches(item, id=job_id)]
+    require("run_attempt" not in job or matches(job, run_attempt=1))
+    require(matches(job, id=job_id, run_id=run_id, name=pin["context"],
+                    check_run_url=f"https://api.github.com/{repo}/check-runs/{check_run['id']}", **success))
+    file = call(f"{repo}/contents/{pin['workflow_path']}?ref={sha}")
+    require(matches(file, type="file", path=pin["workflow_path"], sha=pin["workflow_blob"]))
+    require(call(path) == run)
+    return dict(run=run_id, job=job_id, check=check_run["id"])
+
+
+def verify_merge(*, signer):
+    """Independent read-only follow-up. Never enqueue or infer a direct entry-to-group link."""
+    with closing(reports.ledger(reports.DIRECTORY)) as db:
+        row, = db.execute("""SELECT repo_id,pr,head,node,base,entry,started,registry FROM canary
+            WHERE slot=1 AND entry IS NOT NULL AND revoked IS NOT NULL AND outcome IS NULL""")
+        repo_id, pr, head, node, base, entry, started, registry = row
+        name, _, number, _, profile = profile_for(repo_id, pr, head, registry)
+        repo = f"repos/{policy.OWNER}/{name}"
+        with token(signer, name, repo_id, READ) as read:
+            call = reader(read, name, number)
+            policy.verify_scope(call, name, profile, dict(INSTALLATION_ID=policy.INSTALLATION_ID,
+                                                         APP_SLUG=policy.APP_SLUG))
+            landed = call(f"{repo}/pulls/{pr}")
+            sha = landed["merge_commit_sha"]
+            require(matches(landed, node_id=node, number=pr, state="closed", merged=True)
+                    and matches(landed["head"], sha=head) and matches(landed["base"], ref=profile["default_branch"])
+                    and matches(landed["base"]["repo"], id=repo_id) and SHA.fullmatch(sha))
+            commit = call(f"{repo}/git/commits/{sha}")
+            require(matches(commit, sha=sha) and [parent["sha"] for parent in commit["parents"]] == [base, head])
+            gates = [group_gate(call, repo, profile, pin, sha, pr, started) for pin in profile["required_checks"]]
+        evidence = dict(merged_commit=sha, gates=gates, verified=int(time.time()))
+        update(db, "outcome=? WHERE slot=1 AND entry=? AND outcome IS NULL", json.dumps(evidence), entry)
+        return evidence
