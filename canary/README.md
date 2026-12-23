@@ -16,7 +16,7 @@ a fresh SQLite backup. Provision SCHEMA once in the existing reports.db
 using the collector's ledger connection. Never replace it with a new copy.
 No experiment has been authorized by this change.
 
-The future launcher must supply three independent capabilities to submit.
+The [disabled Hive launcher](hive.md) isolates three capabilities for submit.
 
 * host_get reads live GitHub host metadata, branch protection and Actions
   variables with an authenticated read-only host App. No caching. It returns
@@ -34,7 +34,7 @@ The future launcher must supply three independent capabilities to submit.
   support before a live experiment. Only merge_queues write is requested for
   the mutation. If insufficient, stop for review. Never widen access on retry.
 
-These providers and production provisioning are deliberately absent. The
+Production signers, credentials and provisioning are deliberately absent. The
 module checks host identity, protected tip, observation revision, observe
 mode, manual route off and permit continuity. One globally unique SQLite
 slot commits before token acquisition. Historical reports establish prior
@@ -52,7 +52,7 @@ experiment even if a check, token request or network operation failed.
   App activity and token expiry. Never retry the mutation or delete the row.
 * An entry without revoked means the native receipt survived but cleanup
   is uncertain. Reconcile separately. A successful return requires explicit
-  revocation and verification of both tokens.
+  revocation and verification of both target tokens and the launcher host token.
 * An entry with revoked permits read-only verify_merge using the same
   trusted checkout and signer. It accepts only a landed merge with the
   original base and head as its two ordered parents, exact landed SHA tested
