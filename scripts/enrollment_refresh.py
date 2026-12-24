@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 from dottius_queue import OWNER, OWNER_ID, Refused, read_inputs, require
 
@@ -26,10 +27,12 @@ def github(path, payload=None):
     cmd = ["gh", "api", "--hostname", "github.com", path]
     if writing:
         cmd += ["--method", "POST", "--input", "-"]
-    result = subprocess.run(cmd, input=json.dumps(payload) if writing else None,
-                            env={"PATH": os.environ["PATH"], "GH_TOKEN": token,
-                                 "GH_PROMPT_DISABLED": "1"},
-                            capture_output=True, text=True, timeout=45)
+    with tempfile.TemporaryDirectory() as config:
+        result = subprocess.run(cmd, input=json.dumps(payload) if writing else None,
+                                env={"PATH": os.environ["PATH"], "GH_TOKEN": token,
+                                     "GH_CONFIG_DIR": config, "HOME": config,
+                                     "GH_PROMPT_DISABLED": "1"},
+                                capture_output=True, text=True, timeout=45)
     require(result.returncode == 0, "GitHub request failed. Inspect before retry.")
     return json.loads(result.stdout)
 

@@ -66,7 +66,7 @@ class Refresh(unittest.TestCase):
             return self.refs
         if "/pulls?" in path:
             return self.open
-        if path.endswith("/files"):
+        if path.endswith(("/files", "/files?per_page=100")):
             return [dict(filename=p, status="modified") for p in self.files]
         if path.endswith("/pulls/1"):
             return dict(state="open", number=1, draft=True, changed_files=2,
@@ -148,3 +148,29 @@ class Refresh(unittest.TestCase):
     def test_forbidden_write(self):
         with self.assertRaises(er.Refused):
             er.github(er.HOST + "/pulls/1/merge", {})
+
+    def test_both_targets_drift(self):
+        for name in self.live:
+            self.live[name] = "2" * 40
+        er.run(self.api, True)
+        for profile in json.loads(self.proposed[er.REG]).values():
+            self.assertEqual(profile["required_checks"][0]["workflow_blob"], "2" * 40)
+        self.assertEqual(len(self.writes), 4)
+
+    def test_changed_candidate(self):
+        er.run(self.api, True)
+        self.proposed[er.REG] += " "
+        with self.assertRaises(er.Refused):
+            er.verify_candidate(self.api, 1, self.head)
+
+    def test_separate_credentials(self):
+        with patch.dict(er.os.environ, {"ENROLL_READ": "reader", "ENROLL_HOST_WRITE": "writer"}), \
+                patch.object(er.subprocess, "run") as request:
+            request.return_value.returncode = 0
+            request.return_value.stdout = "{}"
+            er.github(er.HOST)
+            self.assertEqual(request.call_args.kwargs["env"]["GH_TOKEN"], "reader")
+            er.github(er.HOST + "/pulls", {"draft": True})
+            env = request.call_args.kwargs["env"]
+            self.assertEqual(env["GH_TOKEN"], "writer")
+            self.assertNotIn("ENROLL_READ", env)
