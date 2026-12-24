@@ -35,7 +35,7 @@ The registry includes `rusty_mill` and `rusty-remind-me`. Installation access al
 
 ### Trusted CI for each required check
 
-Enroll the numeric Actions workflow ID, workflow path and reviewed Git blob SHA of the YAML file alongside each context and provider. See the pinned definitions for [rusty_mill](https://github.com/Rusty-Mill/rusty_mill/blob/1c7320b3591d6926fa1258222c491cf7dce838a9/.github/workflows/ci.yml) and [rusty-remind-me](https://github.com/Rusty-Mill/rusty-remind-me/blob/c6b0d2820001b847b5e19bb829f7360c7cf6c901/.github/workflows/ci.yml). Review the pin independently before activation.
+Enroll the numeric Actions workflow ID, workflow path and reviewed Git blob SHA of the YAML file alongside each context and provider. See the pinned definitions for [rusty_mill](https://github.com/Rusty-Mill/rusty_mill/blob/1c7320b3591d6926fa1258222c491cf7dce838a9/.github/workflows/ci.yml) and [rusty-remind-me](https://github.com/Rusty-Mill/rusty-remind-me/blob/5d396d391ec63a903ceb3652308e3257e7ac7b1e/.github/workflows/ci.yml). Review the pin independently before activation.
 
 The gate follows the canonical check details link to a job in the current run attempt, verifies its check-run URL and suite, and requires a successful pull_request run for this repository, PR, target branch and head. It requires the enrolled workflow blob at the PR head, the run's recorded base, the PR's reported base and the live default-branch tip. The PR base may lag behind the branch. An older base is acceptable if the workflow is unchanged. A changed CI file, missing PR association, ambiguous evidence or job outside the first 1,000 records blocks admission. Review policy updates separately when CI changes. Use the repository's existing protected process for CI-changing PRs.
 
