@@ -255,3 +255,27 @@ class CanaryTests(unittest.TestCase):
         with self.assertRaises(c.policy.Refused):
             self.submit(change)
         self.assertFalse(self.posts)
+
+    def test_host_cleanup_failure_after_entry(self):
+        from canary import hive
+        from types import SimpleNamespace
+        from contextlib import nullcontext
+        def host(method, path, bearer, body=None):
+            if method == "POST":
+                return 201, dict(token="host", permissions=hive.HOST_READ, repositories=[
+                    dict(id=c.HOST_ID, full_name="Rusty-Mill/.github")])
+            return 200, self.host_get(path)
+        fake_os = SimpleNamespace(uname=lambda: SimpleNamespace(nodename="hive"), getgroups=lambda: [],
+                                  **{key: lambda: 1012 for key in ("getuid", "geteuid", "getgid", "getegid")})
+        flags = SimpleNamespace(isolated=True, dont_write_bytecode=True)
+        with patch.multiple(hive, LIVE_ENABLED=True, os=fake_os, sys=SimpleNamespace(flags=flags), LEDGER=c.reports.DIRECTORY,
+                            request=host, attest=lambda *args: None,
+                            exclusive=lambda: nullcontext((lambda: self.grant, 45))), \
+                patch.object(hive, "revoke", side_effect=ValueError) as revoke:
+            with self.assertRaises(ValueError):
+                hive.launch(host_sign=lambda: "host-jwt", target_sign=lambda: "jwt")
+            revoke.assert_called_once_with("host")
+        self.assertEqual(self.row(), ("ENTRY", None, None))
+        self.assertEqual(self.probes, ["write", "read"])
+        with self.assertRaises(ValueError):
+            c.verify_merge(signer=self.fail)

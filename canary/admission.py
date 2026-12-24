@@ -128,7 +128,8 @@ def update(db, clause, *values):
         require(db.execute("UPDATE canary SET " + clause, values).rowcount == 1)
 
 
-def submit(permit=None, *, host_get=None, read_exclusive_grant=None, signer=None):
+def submit(permit=None, *, host_get=None, read_exclusive_grant=None, signer=None,
+           finish_host=None):
     """Caller supplies a trusted authority and target App signer. No replay, even on failure."""
     authority = protected_authority(host_get, read_exclusive_grant)
     check(permit, authority)
@@ -159,6 +160,8 @@ def submit(permit=None, *, host_get=None, read_exclusive_grant=None, signer=None
                 require(matches(receipt, clientMutationId=p.grant_id)
                         and re.fullmatch("[A-Za-z0-9_-]{1,256}", entry))
                 update(db, "entry=? WHERE slot=1 AND entry IS NULL", entry)
+        if finish_host is not None:
+            finish_host()
         update(db, "revoked=? WHERE slot=1 AND entry=? AND revoked IS NULL", int(time.time()), entry)
         return entry
 
