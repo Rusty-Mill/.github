@@ -1,0 +1,257 @@
+import hashlib
+import json
+import sqlite3
+import tempfile
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from canary import admission as c
+from scripts import dottius_observe
+from test_dottius_queue import Fake, HEAD, TIP, NAME, FULL, PROFILES, WORKFLOW
+
+GROUP = "f" * 40
+
+
+class CanaryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name) / "ledger"
+        config = Path(tmp.name) / "registry"
+        config.write_text(json.dumps(PROFILES))
+        self.db = c.reports.ledger(folder, initialize=True)
+        self.addCleanup(self.db.close)
+        self.db.execute(c.SCHEMA)
+        self.p = c.Permit("e"*40, hashlib.sha256(config.read_bytes()).hexdigest(), 10, 42, HEAD, 1, "g"*24, int(time.time())+180)
+        self.report = (1, 2, "schedule", "d"*40, 10, 42, HEAD, "eligible")
+        self.assertEqual(c.reports.record(self.db, self.report, lambda: True), "would_enqueue")
+        self.fake = Fake()
+        self.grant = self.p
+        self.controls = dict(DOTTIUS_APP_QUEUE="observe", DOTTIUS_ORG_QUEUE_ENABLED="false",
+                             DOTTIUS_OBSERVE_REVISION=self.p.revision)
+        self.branch = dict(name=c.BRANCH, protected=True, commit=dict(sha=self.p.revision))
+        self.receipt = dict(clientMutationId=self.p.grant_id, mergeQueueEntry=dict(id="ENTRY"))
+        self.mints, self.posts, self.deletes, self.probes = [], [], [], []
+        self.extra = {}
+        for obj, key, value in [(c.reports, "DIRECTORY", folder), (c.policy, "CONFIG", config),
+                                (c, "request", self.api), (dottius_observe, "request", self.cleanup)]:
+            mock = patch.object(obj, key, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def cleanup(self, method, path, bearer, *, status_only):
+        self.assertTrue(status_only)
+        if method == "DELETE":
+            self.deletes.append(bearer)
+            return 204, None
+        self.probes.append(bearer)
+        return 401, None
+
+    def api(self, method, path, bearer, body=None):
+        if method == "GET":
+            self.assertEqual(bearer, "read")
+            if path in self.extra:
+                return 200, self.extra[path]
+            return 200, self.fake(path if path.startswith("/installation") else path[1:])
+        self.assertEqual(method, "POST")
+        if path.startswith("/app/"):
+            self.assertEqual(bearer, "jwt")
+            self.assertEqual(body["repository_ids"], [10])
+            permissions = body["permissions"]
+            self.mints.append(permissions)
+            return 201, dict(token=permissions["merge_queues"], permissions=permissions,
+                             repositories=self.fake.data["scope"]["repositories"])
+        self.assertEqual(path, "/graphql")
+        if body["query"] == c.policy.READ_QUERY:
+            self.assertEqual(body["variables"], dict(name=NAME, number=42))
+            return 200, self.fake.data["state"]
+        self.assertEqual(bearer, "write")
+        self.posts.append(body)
+        if isinstance(self.receipt, Exception):
+            raise self.receipt
+        return 200, {"data": {"enqueuePullRequest": self.receipt}}
+
+    def host_get(self, path):
+        if path == c.ROOT:
+            return dict(id=c.HOST_ID, full_name="Rusty-Mill/.github", default_branch=c.BRANCH)
+        if path == f"{c.ROOT}/branches/{c.BRANCH}":
+            return self.branch
+        key = path.split("/")[-1]
+        return dict(name=key, value=self.controls[key])
+
+    def submit(self, authority=None):
+        return c.submit(self.p, host_get=self.host_get, read_exclusive_grant=authority or (lambda: self.grant),
+                        signer=lambda: "jwt")
+
+    def row(self):
+        return self.db.execute("SELECT entry, revoked, outcome FROM canary").fetchone()
+
+    def test_no_default_or_stale_grant(self):
+        with self.assertRaises(ValueError):
+            c.submit()
+        for grant in [None, replace(self.p, revision=TIP), replace(self.p, head=TIP)]:
+            with self.assertRaises(ValueError):
+                self.submit(lambda: grant)
+        for key in self.controls:
+            with patch.dict(self.controls, {key: "wrong"}), self.assertRaises(ValueError):
+                self.submit()
+        with patch.dict(self.branch, protected=False), self.assertRaises(ValueError):
+            self.submit()
+        self.p = replace(self.p, expires=1)
+        with self.assertRaises(ValueError):
+            self.submit(lambda: self.p)
+        self.assertIsNone(self.row())
+        self.assertFalse(self.mints)
+
+    def test_no_promotion_of_unconfirmed_report(self):
+        with self.db:
+            self.db.execute("UPDATE reservations SET state='reserved'")
+        with self.assertRaises(ValueError):
+            self.submit()
+        self.assertFalse(self.mints)
+
+    def test_exact_one_across_connections(self):
+        self.assertEqual(self.submit(), "ENTRY")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.submit()
+        self.assertEqual(self.mints, [c.READ, c.WRITE])
+        self.assertEqual(self.posts, [dict(query=c.MUTATION, variables=dict(input=dict(
+            pullRequestId="PR_42", expectedHeadOid=HEAD, clientMutationId=self.p.grant_id)))])
+        self.assertEqual(self.deletes, ["write", "read"])
+        self.assertEqual(self.probes, self.deletes)
+        self.assertTrue(self.row()[1])
+
+    def test_competing_process(self):
+        def concurrent():
+            if self.row():
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.submit()
+            return self.grant
+        self.submit(concurrent)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_late_hold(self):
+        def change():
+            if self.mints:
+                self.fake.data["pr"]["body"] = "/hold"
+            return self.grant
+        with self.assertRaises(c.policy.Refused):
+            self.submit(change)
+        self.assertFalse(self.posts)
+        self.assertEqual(self.deletes, ["write", "read"])
+
+    def test_grant_withdrawn(self):
+        with self.assertRaises(ValueError):
+            self.submit(iter([self.grant]*5 + [None]).__next__)
+        self.assertFalse(self.posts)
+        self.assertEqual(self.deletes, ["write", "read"])
+
+    def test_ambiguous_no_retry(self):
+        self.receipt = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            self.submit()
+        self.assertEqual(self.row(), (None, None, None))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.submit()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_wrong_echo(self):
+        self.receipt["clientMutationId"] = "other"
+        with self.assertRaises(ValueError):
+            self.submit()
+        self.assertEqual(self.row(), (None, None, None))
+
+    def test_cleanup_failure_preserves_receipt(self):
+        with patch.object(dottius_observe, "request", return_value=(403, None)):
+            with self.assertRaises(ValueError):
+                self.submit()
+        self.assertEqual(self.row(), ("ENTRY", None, None))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.submit()
+        self.assertEqual(len(self.posts), 1)
+
+    def landed(self):
+        self.submit()
+        self.fake.data["pr"].update(merged=True, state="closed", merge_commit_sha=GROUP, node_id="PR_42")
+        check = self.fake.data["check"]
+        check["check_runs"][0]["head_sha"] = GROUP
+        run = self.fake.data["run"]
+        run.update(head_sha=GROUP, event="merge_group", head_branch="gh-readonly-queue/trunk/pr-42-abc",
+                   run_attempt=1, created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        job = self.fake.data["jobs"]["jobs"][0]
+        job.update(head_sha=GROUP)
+        paths = {f"git/commits/{GROUP}": dict(sha=GROUP, parents=[dict(sha=TIP), dict(sha=HEAD)]),
+                 f"commits/{GROUP}/check-runs?check_name=ci+beta&filter=latest&per_page=2": check,
+                 "actions/runs/11/attempts/1/jobs?per_page=100": dict(total_count=1, jobs=[job]), f"contents/{WORKFLOW}?ref={GROUP}": self.fake.data["file"]}
+        self.extra = {f"/repos/{FULL}/" + k: v for k, v in paths.items()}
+
+    def test_verified_outcome(self):
+        self.landed()
+        result = c.verify_merge(signer=lambda: "jwt")
+        self.assertEqual(result["merged_commit"], GROUP)
+        self.assertEqual(json.loads(self.row()[2])["gates"], [dict(run=11, job=12, check=14)])
+        self.assertEqual(self.mints, [c.READ, c.WRITE, c.READ])
+
+    def test_unrelated_or_failed_ci(self):
+        self.landed()
+        for field, value in dict(event="pull_request", workflow_id=99, run_attempt=2,
+                                 head_sha=HEAD, conclusion="failure", head_branch="main").items():
+            with patch.dict(self.fake.data["run"], {field: value}), self.assertRaises(ValueError):
+                c.verify_merge(signer=lambda: "jwt")
+        self.assertIsNone(self.row()[2])
+        self.assertEqual(len(self.posts), 1)
+
+    def test_registry_changed_before_submission(self):
+        c.policy.CONFIG.write_bytes(c.policy.CONFIG.read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            self.submit()
+        self.assertIsNone(self.row())
+        self.assertFalse(self.mints)
+
+    def test_registry_changed_after_submission(self):
+        self.landed()
+        c.policy.CONFIG.write_bytes(c.policy.CONFIG.read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            c.verify_merge(signer=lambda: "jwt")
+        self.assertIsNone(self.row()[2])
+
+    def test_attempt_or_membership_mismatch(self):
+        self.landed()
+        batch = self.extra[f"/repos/{FULL}/actions/runs/11/attempts/1/jobs?per_page=100"]
+        job = batch["jobs"][0]
+        for change in (dict(run_attempt=2), dict(id=99), dict(run_attempt=None)):
+            with patch.dict(job, change), self.assertRaises(ValueError):
+                c.verify_merge(signer=lambda: "jwt")
+        batch["total_count"] = 2
+        with self.assertRaises(ValueError):
+            c.verify_merge(signer=lambda: "jwt")
+        self.assertIsNone(self.row()[2])
+
+    def test_stale_final_control_check(self):
+        with patch.object(c.time, "monotonic", side_effect=[0, 6]), self.assertRaises(ValueError):
+            self.submit()
+        self.assertFalse(self.posts)
+
+    def test_broader_write_token_revoked(self):
+        original = self.api
+        def broad(*args):
+            code, doc = original(*args)
+            if isinstance(doc, dict) and doc.get("token") == "write":
+                doc["permissions"] = dict(c.WRITE, contents="write")
+            return code, doc
+        with patch.object(c, "request", broad), self.assertRaises(ValueError):
+            self.submit()
+        self.assertFalse(self.posts)
+        self.assertEqual(self.probes, ["write", "read"])
+
+    def test_changed_head_before_write(self):
+        def change():
+            if self.mints:
+                self.fake.data["state"]["data"]["repository"]["pullRequest"]["headRefOid"] = TIP
+            return self.grant
+        with self.assertRaises(c.policy.Refused):
+            self.submit(change)
+        self.assertFalse(self.posts)
