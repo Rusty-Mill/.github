@@ -18,13 +18,20 @@ from scripts.dottius_webhook import reject_constant, unique_object
 CONTROL = Path("/etc/dottius-canary")
 RELEASES = Path("/opt/dottius-canary")
 LEDGER = Path("/home/dottius/.local/share/dottius-admission")
-HOST_READ = {"contents": "read", "variables": "read"}
+HOST_READ = admission.HOST_READ
+AppSigner = admission.AppSigner
 FILES = ("canary/hive.py", "canary/admission.py", "queue/repositories.json",
          "scripts/dottius_admission.py", "scripts/dottius_queue.py", "scripts/dottius_dispatcher.py",
          "scripts/dottius_webhook.py", "scripts/dottius_transport.py", "scripts/dottius_observe.py")
 
 
 LIVE_ENABLED = False  # No runtime override. Requires a separately reviewed source change.
+
+
+def validate_pair(host, target, installation):
+    admission.validate_signer(host, installation, True)
+    admission.validate_signer(target, int(admission.policy.INSTALLATION_ID), False)
+    require(host.app_id != target.app_id and host.sign is not target.sign)
 
 
 def trusted(info, kind):
@@ -101,8 +108,7 @@ def exclusive():
 
 @contextmanager
 def host_reader(installation, sign, revision):
-    scope = {"repository_ids": [HOST_ID], "permissions": HOST_READ}
-    status, doc = request("POST", f"/app/installations/{installation}/access_tokens", sign(), scope)
+    status, doc = admission.mint(sign, HOST_ID, HOST_READ, host_installation=installation)
     bearer = doc["token"]
     require(isinstance(bearer, str) and bearer and bearer.isascii() and bearer.isprintable())
     try:
@@ -111,7 +117,8 @@ def host_reader(installation, sign, revision):
                 and doc["permissions"] in (HOST_READ, dict(HOST_READ, metadata="read")))
         allowed = {ROOT, f"{ROOT}/branches/{BRANCH}", f"{ROOT}/git/trees/{revision}?recursive=1"}
         allowed.update(f"{ROOT}/actions/variables/{name}" for name in
-                       ("DOTTIUS_APP_QUEUE", "DOTTIUS_ORG_QUEUE_ENABLED", "DOTTIUS_OBSERVE_REVISION"))
+                       ("DOTTIUS_APP_QUEUE", "DOTTIUS_ORG_QUEUE_ENABLED", "DOTTIUS_OBSERVE_REVISION",
+                        "DOTTIUS_ADMISSION_TARGET", "DOTTIUS_ADMISSION_MODE"))
 
         def get(path):
             require(path in allowed)
@@ -147,13 +154,13 @@ def launch(*, host_sign=None, target_sign=None):
     """The offline tests inject synthetic signers. No production caller."""
     if LIVE_ENABLED is not True:
         raise PermissionError("Live admission is disabled")
-    require(callable(host_sign) and callable(target_sign) and host_sign is not target_sign)
     require(os.uname().nodename.split(".")[0].lower() == "hive"
             and os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 1012
             and set(os.getgroups()) <= {1012} and admission.reports.DIRECTORY == LEDGER
             and sys.flags.isolated and sys.flags.dont_write_bytecode)
     with exclusive() as (read, installation):
         permit = read()
+        validate_pair(host_sign, target_sign, installation)
         with ExitStack() as stack:
             get = stack.enter_context(host_reader(installation, host_sign, permit.revision))
             attest(get, permit)
