@@ -6,6 +6,8 @@ import os
 import stat
 import sys
 import time
+from dataclasses import dataclass, field
+from typing import Callable
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -25,6 +27,48 @@ FILES = ("canary/hive.py", "canary/admission.py", "queue/repositories.json",
 
 
 LIVE_ENABLED = False  # No runtime override. Requires a separately reviewed source change.
+
+
+@dataclass(frozen=True)
+class AppSigner:
+    """Identity from protected configuration. sign returns a fresh, short-lived App JWT."""
+    app_id: int
+    installation: int
+    sign: Callable[[], str] = field(repr=False)
+
+
+def qualified_signers(host, target, installation):
+    """Validate each credential against GitHub immediately before its token request."""
+    policy = admission.policy
+    for item in (host, target):
+        require(type(item) is AppSigner and positive(item.app_id)
+                and positive(item.installation) and callable(item.sign))
+    require(positive(installation) and host.installation == installation
+            and installation != 195236441 and host.installation != target.installation
+            and host.app_id != target.app_id and host.sign is not target.sign
+            and str(target.installation) == policy.INSTALLATION_ID)
+
+    def checked(item, expected, host_role):
+        def issue():
+            try:
+                jwt = item.sign()
+                require(type(jwt) is str and jwt.isascii() and jwt.isprintable()
+                        and jwt.strip() == jwt and 0 < len(jwt) <= 8192)
+                code, doc = request("GET", f"/app/installations/{item.installation}", jwt)
+                require(code == 200 and matches(doc, id=item.installation, app_id=item.app_id,
+                                                target_type="Organization", target_id=policy.OWNER_ID,
+                                                repository_selection="selected")
+                        and matches(doc["account"], id=policy.OWNER_ID, login=policy.OWNER)
+                        and doc["suspended_at"] is None)
+                if not host_role:
+                    require(doc["app_slug"] == policy.APP_SLUG)
+                require(doc["permissions"] in (expected, dict(expected, metadata="read")))
+                return jwt
+            except Exception:
+                raise ValueError("App signer qualification failed") from None
+        return issue
+
+    return checked(host, HOST_READ, True), checked(target, admission.READ | admission.WRITE, False)
 
 
 def trusted(info, kind):
@@ -111,7 +155,8 @@ def host_reader(installation, sign, revision):
                 and doc["permissions"] in (HOST_READ, dict(HOST_READ, metadata="read")))
         allowed = {ROOT, f"{ROOT}/branches/{BRANCH}", f"{ROOT}/git/trees/{revision}?recursive=1"}
         allowed.update(f"{ROOT}/actions/variables/{name}" for name in
-                       ("DOTTIUS_APP_QUEUE", "DOTTIUS_ORG_QUEUE_ENABLED", "DOTTIUS_OBSERVE_REVISION"))
+                       ("DOTTIUS_APP_QUEUE", "DOTTIUS_ORG_QUEUE_ENABLED", "DOTTIUS_OBSERVE_REVISION",
+                        "DOTTIUS_ADMISSION_TARGET", "DOTTIUS_ADMISSION_MODE"))
 
         def get(path):
             require(path in allowed)
@@ -147,13 +192,13 @@ def launch(*, host_sign=None, target_sign=None):
     """The offline tests inject synthetic signers. No production caller."""
     if LIVE_ENABLED is not True:
         raise PermissionError("Live admission is disabled")
-    require(callable(host_sign) and callable(target_sign) and host_sign is not target_sign)
     require(os.uname().nodename.split(".")[0].lower() == "hive"
             and os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 1012
             and set(os.getgroups()) <= {1012} and admission.reports.DIRECTORY == LEDGER
             and sys.flags.isolated and sys.flags.dont_write_bytecode)
     with exclusive() as (read, installation):
         permit = read()
+        host_sign, target_sign = qualified_signers(host_sign, target_sign, installation)
         with ExitStack() as stack:
             get = stack.enter_context(host_reader(installation, host_sign, permit.revision))
             attest(get, permit)

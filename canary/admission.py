@@ -53,6 +53,13 @@ def protected_authority(host_get, read_exclusive_grant):
         for key, value in (("DOTTIUS_APP_QUEUE", "observe"), ("DOTTIUS_ORG_QUEUE_ENABLED", "false"),
                            ("DOTTIUS_OBSERVE_REVISION", grant.revision)):
             require(matches(host_get(f"{ROOT}/actions/variables/{key}"), name=key, value=value))
+        env = {"GITHUB_SHA": grant.revision}
+        for name in ("ADMISSION_MODE", "ADMISSION_TARGET"):
+            key = "DOTTIUS_" + name
+            row = host_get(f"{ROOT}/actions/variables/{key}")
+            require(matches(row, name=key))
+            env[name] = row["value"]
+        require(policy.report_target(env, {"id": grant.repo_id}) == (grant.pr, grant.head))
         branch = host_get(f"{ROOT}/branches/{BRANCH}")
         require(matches(branch, name=BRANCH, protected=True) and matches(branch["commit"], sha=grant.revision))
         require(read_exclusive_grant() == grant)
@@ -116,8 +123,9 @@ def reserve(db, p):
         db.execute("BEGIN IMMEDIATE")
         require(not db.execute("SELECT 1 FROM reservations WHERE state='reserved'").fetchone())
         require(db.execute("""SELECT state,verdict FROM reservations JOIN reports
-            USING(repo_id,pr,head,run_id) WHERE repo_id=? AND pr=? AND head=? AND run_id=?""",
-                           (p.repo_id, p.pr, p.head, p.report)).fetchall() == [("reported", "eligible")])
+            USING(repo_id,pr,head,run_id) WHERE repo_id=? AND pr=? AND head=? AND run_id=?
+            AND reports.revision=?""",
+                           (p.repo_id, p.pr, p.head, p.report, p.revision)).fetchall() == [("reported", "eligible")])
         db.execute("""INSERT INTO canary(slot,revision,registry,repo_id,pr,head,report,grant_id,expires,started)
                       VALUES(1,?,?,?,?,?,?,?,?,?)""", (p.revision, p.registry, p.repo_id, p.pr, p.head, p.report,
                                                      p.grant_id, p.expires, int(time.time())))

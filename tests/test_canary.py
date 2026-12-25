@@ -26,12 +26,14 @@ class CanaryTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.execute(c.SCHEMA)
         self.p = c.Permit("e"*40, hashlib.sha256(config.read_bytes()).hexdigest(), 10, 42, HEAD, 1, "g"*24, int(time.time())+180)
-        self.report = (1, 2, "schedule", "d"*40, 10, 42, HEAD, "eligible")
+        self.report = (1, 2, "schedule", self.p.revision, 10, 42, HEAD, "eligible")
         self.assertEqual(c.reports.record(self.db, self.report, lambda: True), "would_enqueue")
         self.fake = Fake()
         self.grant = self.p
         self.controls = dict(DOTTIUS_APP_QUEUE="observe", DOTTIUS_ORG_QUEUE_ENABLED="false",
-                             DOTTIUS_OBSERVE_REVISION=self.p.revision)
+                             DOTTIUS_OBSERVE_REVISION=self.p.revision,
+                             DOTTIUS_ADMISSION_MODE="report",
+                             DOTTIUS_ADMISSION_TARGET=f"{self.p.revision}:10:42:{HEAD}")
         self.branch = dict(name=c.BRANCH, protected=True, commit=dict(sha=self.p.revision))
         self.receipt = dict(clientMutationId=self.p.grant_id, mergeQueueEntry=dict(id="ENTRY"))
         self.mints, self.posts, self.deletes, self.probes = [], [], [], []
@@ -103,6 +105,27 @@ class CanaryTests(unittest.TestCase):
         self.p = replace(self.p, expires=1)
         with self.assertRaises(ValueError):
             self.submit(lambda: self.p)
+        self.assertIsNone(self.row())
+        self.assertFalse(self.mints)
+
+    def test_historical_report_cannot_consume_slot(self):
+        with self.db:
+            self.db.execute("UPDATE reports SET revision=?", ("d"*40,))
+        self.assertEqual(c.reports.record(self.db, (3, 4, *self.report[2:]), lambda: True),
+                         "duplicate")
+        for run in (1, 3):
+            self.p = self.grant = replace(self.p, report=run)
+            with self.assertRaises(ValueError):
+                self.submit()
+        self.assertIsNone(self.row())
+        self.assertFalse(self.mints)
+        self.assertFalse(self.posts)
+
+    def test_report_target_bound_to_head_and_host(self):
+        for target in (f"{TIP}:10:42:{HEAD}", f"{self.p.revision}:10:43:{HEAD}",
+                       f"{self.p.revision}:11:42:{HEAD}", f"{self.p.revision}:10:42:{TIP}"):
+            with patch.dict(self.controls, DOTTIUS_ADMISSION_TARGET=target), self.assertRaises(ValueError):
+                self.submit()
         self.assertIsNone(self.row())
         self.assertFalse(self.mints)
 
@@ -269,6 +292,7 @@ class CanaryTests(unittest.TestCase):
                                   **{key: lambda: 1012 for key in ("getuid", "geteuid", "getgid", "getegid")})
         flags = SimpleNamespace(isolated=True, dont_write_bytecode=True)
         with patch.multiple(hive, LIVE_ENABLED=True, os=fake_os, sys=SimpleNamespace(flags=flags), LEDGER=c.reports.DIRECTORY,
+                            qualified_signers=lambda a, b, _: (a, b),
                             request=host, attest=lambda *args: None,
                             exclusive=lambda: nullcontext((lambda: self.grant, 45))), \
                 patch.object(hive, "revoke", side_effect=ValueError) as revoke:
