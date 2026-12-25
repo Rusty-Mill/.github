@@ -4,7 +4,8 @@ import json
 import re
 import time
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Callable
 
 from scripts import dottius_admission as reports, dottius_queue as policy
 from scripts.dottius_dispatcher import positive
@@ -32,6 +33,51 @@ SHA = re.compile("[0-9a-f]{40}")
 
 
 @dataclass(frozen=True)
+class AppSigner:
+    """Identity from protected configuration. sign returns a fresh, short-lived App JWT."""
+    app_id: int
+    installation: int
+    sign: Callable[[], str] = field(repr=False)
+
+
+HOST_READ = {"contents": "read", "variables": "read"}
+
+
+def validate_signer(item, installation, host):
+    require(type(item) is AppSigner and positive(item.app_id) and positive(item.installation)
+            and callable(item.sign) and positive(installation) and item.installation == installation
+            and installation != 195236441 and (str(installation) == policy.INSTALLATION_ID) != host)
+
+
+def mint(item, repo_id, permissions, *, host_installation=None):
+    """Qualify the very same JWT used for this one installation-token POST."""
+    host = host_installation is not None
+    installation = host_installation if host else int(policy.INSTALLATION_ID)
+    validate_signer(item, installation, host)
+    require(positive(repo_id) and ((repo_id == HOST_ID and permissions == HOST_READ) if host
+            else (repo_id != HOST_ID and permissions in (READ, WRITE))))
+    expected = HOST_READ if host else READ | WRITE
+    path = f"/app/installations/{installation}"
+    try:
+        jwt = item.sign()
+        require(type(jwt) is str and jwt.isascii() and jwt.isprintable()
+                and jwt.strip() == jwt and 0 < len(jwt) <= 8192)
+        code, doc = request("GET", path, jwt)
+        require(code == 200 and matches(doc, id=installation, app_id=item.app_id,
+                                        target_type="Organization", target_id=policy.OWNER_ID,
+                                        repository_selection="selected")
+                and matches(doc["account"], id=policy.OWNER_ID, login=policy.OWNER)
+                and doc["suspended_at"] is None)
+        if not host:
+            require(doc["app_slug"] == policy.APP_SLUG)
+        require(doc["permissions"] in (expected, dict(expected, metadata="read")))
+    except Exception:
+        raise ValueError("App signer qualification failed") from None
+    return request("POST", path + "/access_tokens", jwt,
+                   {"repository_ids": [repo_id], "permissions": permissions})
+
+
+@dataclass(frozen=True)
 class Permit:
     revision: str
     registry: str
@@ -53,6 +99,13 @@ def protected_authority(host_get, read_exclusive_grant):
         for key, value in (("DOTTIUS_APP_QUEUE", "observe"), ("DOTTIUS_ORG_QUEUE_ENABLED", "false"),
                            ("DOTTIUS_OBSERVE_REVISION", grant.revision)):
             require(matches(host_get(f"{ROOT}/actions/variables/{key}"), name=key, value=value))
+        env = {"GITHUB_SHA": grant.revision}
+        for name in ("ADMISSION_MODE", "ADMISSION_TARGET"):
+            key = "DOTTIUS_" + name
+            row = host_get(f"{ROOT}/actions/variables/{key}")
+            require(matches(row, name=key))
+            env[name] = row["value"]
+        require(policy.report_target(env, {"id": grant.repo_id}) == (grant.pr, grant.head))
         branch = host_get(f"{ROOT}/branches/{BRANCH}")
         require(matches(branch, name=BRANCH, protected=True) and matches(branch["commit"], sha=grant.revision))
         require(read_exclusive_grant() == grant)
@@ -81,8 +134,7 @@ def profile_for(repo_id, pr, head, registry):
 
 @contextmanager
 def token(signer, name, repo_id, permissions):
-    status, doc = request("POST", f"/app/installations/{policy.INSTALLATION_ID}/access_tokens",
-                          signer(), {"repository_ids": [repo_id], "permissions": permissions})
+    status, doc = mint(signer, repo_id, permissions)
     bearer = doc["token"]
     require(isinstance(bearer, str) and bearer.isascii() and bearer.isprintable() and bearer)
     try:
@@ -116,8 +168,9 @@ def reserve(db, p):
         db.execute("BEGIN IMMEDIATE")
         require(not db.execute("SELECT 1 FROM reservations WHERE state='reserved'").fetchone())
         require(db.execute("""SELECT state,verdict FROM reservations JOIN reports
-            USING(repo_id,pr,head,run_id) WHERE repo_id=? AND pr=? AND head=? AND run_id=?""",
-                           (p.repo_id, p.pr, p.head, p.report)).fetchall() == [("reported", "eligible")])
+            USING(repo_id,pr,head,run_id) WHERE repo_id=? AND pr=? AND head=? AND run_id=?
+            AND reports.revision=?""",
+                           (p.repo_id, p.pr, p.head, p.report, p.revision)).fetchall() == [("reported", "eligible")])
         db.execute("""INSERT INTO canary(slot,revision,registry,repo_id,pr,head,report,grant_id,expires,started)
                       VALUES(1,?,?,?,?,?,?,?,?,?)""", (p.revision, p.registry, p.repo_id, p.pr, p.head, p.report,
                                                      p.grant_id, p.expires, int(time.time())))
