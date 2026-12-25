@@ -10,10 +10,12 @@ class SignerTests(unittest.TestCase):
         self.host = h.AppSigner(100, 45, Mock(return_value="host-jwt"))
         self.target = h.AppSigner(200, int(h.admission.policy.INSTALLATION_ID),
                                   Mock(return_value="target-jwt"))
-        self.api = self.enterContext(patch.object(h, "request", side_effect=self.inspect))
+        self.api = self.enterContext(patch.object(h.admission, "request", side_effect=self.inspect))
         self.edit = {}
 
-    def inspect(self, method, path, token):
+    def inspect(self, method, path, token, body=None):
+        if method == "POST":
+            return 201, token
         self.assertEqual(method, "GET")
         host = token == "host-jwt"
         item = self.host if host else self.target
@@ -28,22 +30,24 @@ class SignerTests(unittest.TestCase):
         return 200, result | self.edit
 
     def pair(self):
-        return h.qualified_signers(self.host, self.target, 45)
+        h.validate_pair(self.host, self.target, 45)
+        return (lambda: h.admission.mint(self.host, h.HOST_ID, h.HOST_READ, host_installation=45)[1],
+                lambda: h.admission.mint(self.target, 10, h.admission.READ)[1])
 
     def test_qualification_is_lazy_and_repeated(self):
         host, target = self.pair()
         self.api.assert_not_called()
         self.assertEqual((host(), target(), target()), ("host-jwt", "target-jwt", "target-jwt"))
-        self.assertEqual(self.api.call_count, 3)
+        self.assertEqual(self.api.call_count, 6)
         self.assertNotIn("host-jwt", repr(self.host))
 
     def test_aliased_or_wrong_identity(self):
         for change in (dict(app_id=100), dict(installation=45), dict(sign=self.host.sign),
                        dict(installation=42), dict(app_id=True)):
             with self.assertRaises(ValueError):
-                h.qualified_signers(self.host, replace(self.target, **change), 45)
+                h.validate_pair(self.host, replace(self.target, **change), 45)
         with self.assertRaises(ValueError):
-            h.qualified_signers(replace(self.host, installation=195236441), self.target, 195236441)
+            h.validate_pair(replace(self.host, installation=195236441), self.target, 195236441)
         self.api.assert_not_called()
 
     def test_drift_aborts_next_signature(self):

@@ -26,3 +26,8 @@ fresh preflights, native gates, original receipt and verified cleanup.
 
 Production bootstrap, system permission checks, live activation and any
 change to reporting configuration require separate authorization.
+
+Standalone verify_merge requires the same target AppSigner descriptor as
+submission. All host, target read, target write and follow-up mints use
+admission.mint. It authenticates the installation and then presents that same
+JWT exactly once for the scoped request. A raw callback cannot mint a token.

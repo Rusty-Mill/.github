@@ -38,6 +38,10 @@ class CanaryTests(unittest.TestCase):
         self.receipt = dict(clientMutationId=self.p.grant_id, mergeQueueEntry=dict(id="ENTRY"))
         self.mints, self.posts, self.deletes, self.probes = [], [], [], []
         self.extra = {}
+        self.jwt_events = []
+        self.installation_edit = {}
+        self.signatures = iter(["target-read", "target-write"] + [f"follow-{i}" for i in range(15)])
+        self.signer = c.AppSigner(200, int(c.policy.INSTALLATION_ID), lambda: next(self.signatures))
         for obj, key, value in [(c.reports, "DIRECTORY", folder), (c.policy, "CONFIG", config),
                                 (c, "request", self.api), (dottius_observe, "request", self.cleanup)]:
             mock = patch.object(obj, key, value)
@@ -53,6 +57,21 @@ class CanaryTests(unittest.TestCase):
         return 401, None
 
     def api(self, method, path, bearer, body=None):
+        if path.startswith("/app/installations/"):
+            self.jwt_events.append((method, path, bearer))
+            host = bearer == "host-jwt"
+            if method == "GET":
+                return 200, dict(id=45 if host else self.signer.installation,
+                                 app_id=100 if host else self.signer.app_id,
+                                 target_type="Organization", target_id=c.policy.OWNER_ID,
+                                 account=dict(login=c.policy.OWNER, id=c.policy.OWNER_ID),
+                                 repository_selection="selected", suspended_at=None,
+                                 permissions=c.HOST_READ if host else c.READ | c.WRITE,
+                                 app_slug=c.policy.APP_SLUG) | self.installation_edit
+            if host:
+                self.assertEqual(body, dict(repository_ids=[c.HOST_ID], permissions=c.HOST_READ))
+                return 201, dict(token="host", permissions=c.HOST_READ, repositories=[
+                    dict(id=c.HOST_ID, full_name="Rusty-Mill/.github")])
         if method == "GET":
             self.assertEqual(bearer, "read")
             if path in self.extra:
@@ -60,7 +79,6 @@ class CanaryTests(unittest.TestCase):
             return 200, self.fake(path if path.startswith("/installation") else path[1:])
         self.assertEqual(method, "POST")
         if path.startswith("/app/"):
-            self.assertEqual(bearer, "jwt")
             self.assertEqual(body["repository_ids"], [10])
             permissions = body["permissions"]
             self.mints.append(permissions)
@@ -86,7 +104,7 @@ class CanaryTests(unittest.TestCase):
 
     def submit(self, authority=None):
         return c.submit(self.p, host_get=self.host_get, read_exclusive_grant=authority or (lambda: self.grant),
-                        signer=lambda: "jwt")
+                        signer=self.signer)
 
     def row(self):
         return self.db.execute("SELECT entry, revoked, outcome FROM canary").fetchone()
@@ -211,19 +229,36 @@ class CanaryTests(unittest.TestCase):
                  "actions/runs/11/attempts/1/jobs?per_page=100": dict(total_count=1, jobs=[job]), f"contents/{WORKFLOW}?ref={GROUP}": self.fake.data["file"]}
         self.extra = {f"/repos/{FULL}/" + k: v for k, v in paths.items()}
 
+    def test_follow_up_refuses_unqualified_credentials_before_post(self):
+        self.landed()
+        self.jwt_events.clear()
+        for edit in (dict(app_id=123), dict(suspended_at="now"),
+                     dict(permissions=dict(c.READ | c.WRITE, administration="write"))):
+            self.installation_edit = edit
+            with self.assertRaises(ValueError):
+                c.verify_merge(signer=self.signer)
+        with self.assertRaises(ValueError):
+            c.verify_merge(signer=lambda: "raw")
+        self.assertEqual([e[0] for e in self.jwt_events], ["GET"] * 3)
+        self.assertEqual(self.mints, [c.READ, c.WRITE])
+        self.assertIsNone(self.row()[2])
+
     def test_verified_outcome(self):
         self.landed()
-        result = c.verify_merge(signer=lambda: "jwt")
+        result = c.verify_merge(signer=self.signer)
         self.assertEqual(result["merged_commit"], GROUP)
         self.assertEqual(json.loads(self.row()[2])["gates"], [dict(run=11, job=12, check=14)])
         self.assertEqual(self.mints, [c.READ, c.WRITE, c.READ])
+        path = f"/app/installations/{self.signer.installation}"
+        self.assertEqual(self.jwt_events, [event for jwt in ("target-read", "target-write", "follow-0")
+                         for event in (("GET", path, jwt), ("POST", path + "/access_tokens", jwt))])
 
     def test_unrelated_or_failed_ci(self):
         self.landed()
         for field, value in dict(event="pull_request", workflow_id=99, run_attempt=2,
                                  head_sha=HEAD, conclusion="failure", head_branch="main").items():
             with patch.dict(self.fake.data["run"], {field: value}), self.assertRaises(ValueError):
-                c.verify_merge(signer=lambda: "jwt")
+                c.verify_merge(signer=self.signer)
         self.assertIsNone(self.row()[2])
         self.assertEqual(len(self.posts), 1)
 
@@ -238,7 +273,7 @@ class CanaryTests(unittest.TestCase):
         self.landed()
         c.policy.CONFIG.write_bytes(c.policy.CONFIG.read_bytes() + b" ")
         with self.assertRaises(ValueError):
-            c.verify_merge(signer=lambda: "jwt")
+            c.verify_merge(signer=self.signer)
         self.assertIsNone(self.row()[2])
 
     def test_attempt_or_membership_mismatch(self):
@@ -247,10 +282,10 @@ class CanaryTests(unittest.TestCase):
         job = batch["jobs"][0]
         for change in (dict(run_attempt=2), dict(id=99), dict(run_attempt=None)):
             with patch.dict(job, change), self.assertRaises(ValueError):
-                c.verify_merge(signer=lambda: "jwt")
+                c.verify_merge(signer=self.signer)
         batch["total_count"] = 2
         with self.assertRaises(ValueError):
-            c.verify_merge(signer=lambda: "jwt")
+            c.verify_merge(signer=self.signer)
         self.assertIsNone(self.row()[2])
 
     def test_stale_final_control_check(self):
@@ -284,22 +319,23 @@ class CanaryTests(unittest.TestCase):
         from types import SimpleNamespace
         from contextlib import nullcontext
         def host(method, path, bearer, body=None):
-            if method == "POST":
-                return 201, dict(token="host", permissions=hive.HOST_READ, repositories=[
-                    dict(id=c.HOST_ID, full_name="Rusty-Mill/.github")])
+            self.assertEqual((method, bearer), ("GET", "host"))
             return 200, self.host_get(path)
         fake_os = SimpleNamespace(uname=lambda: SimpleNamespace(nodename="hive"), getgroups=lambda: [],
                                   **{key: lambda: 1012 for key in ("getuid", "geteuid", "getgid", "getegid")})
         flags = SimpleNamespace(isolated=True, dont_write_bytecode=True)
         with patch.multiple(hive, LIVE_ENABLED=True, os=fake_os, sys=SimpleNamespace(flags=flags), LEDGER=c.reports.DIRECTORY,
-                            qualified_signers=lambda a, b, _: (a, b),
                             request=host, attest=lambda *args: None,
                             exclusive=lambda: nullcontext((lambda: self.grant, 45))), \
                 patch.object(hive, "revoke", side_effect=ValueError) as revoke:
             with self.assertRaises(ValueError):
-                hive.launch(host_sign=lambda: "host-jwt", target_sign=lambda: "jwt")
+                host_tokens = iter(["host-jwt"])
+                hive.launch(host_sign=c.AppSigner(100, 45, lambda: next(host_tokens)), target_sign=self.signer)
             revoke.assert_called_once_with("host")
         self.assertEqual(self.row(), ("ENTRY", None, None))
+        self.assertEqual(self.jwt_events[:2], [
+            ("GET", "/app/installations/45", "host-jwt"),
+            ("POST", "/app/installations/45/access_tokens", "host-jwt")])
         self.assertEqual(self.probes, ["write", "read"])
         with self.assertRaises(ValueError):
             c.verify_merge(signer=self.fail)
