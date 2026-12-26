@@ -43,19 +43,49 @@ class AppSigner:
 HOST_READ = {"contents": "read", "variables": "read"}
 
 
+@dataclass(frozen=True)
+class AppIdentity:
+    app_id: int
+    installation: int
+    slug: str
+    repository: int
+
+
+# Enroll both dedicated Apps together in a separately reviewed release.
+HOST_IDENTITY = None
+TARGET_IDENTITY = None
+
+
+def identity(host):
+    reader, target = HOST_IDENTITY, TARGET_IDENTITY
+    for pin in (reader, target):
+        require(type(pin) is AppIdentity and positive(pin.app_id)
+                and positive(pin.installation) and positive(pin.repository)
+                and type(pin.slug) is str and re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", pin.slug)
+                and pin.app_id not in (5980572, 6312250)
+                and pin.installation not in (int(policy.INSTALLATION_ID), 195236441)
+                and pin.slug != policy.APP_SLUG)
+    require(reader.app_id != target.app_id and reader.installation != target.installation
+            and reader.slug != target.slug and reader.repository == HOST_ID
+            and target.repository != HOST_ID)
+    return reader if host else target
+
+
 def validate_signer(item, installation, host):
+    pin = identity(host)
     require(type(item) is AppSigner and positive(item.app_id) and positive(item.installation)
-            and callable(item.sign) and positive(installation) and item.installation == installation
-            and installation != 195236441 and (str(installation) == policy.INSTALLATION_ID) != host)
+            and callable(item.sign) and positive(installation) and item.app_id == pin.app_id
+            and item.installation == installation == pin.installation)
+    return pin
 
 
 def mint(item, repo_id, permissions, *, host_installation=None):
     """Qualify the very same JWT used for this one installation-token POST."""
     host = host_installation is not None
-    installation = host_installation if host else int(policy.INSTALLATION_ID)
-    validate_signer(item, installation, host)
-    require(positive(repo_id) and ((repo_id == HOST_ID and permissions == HOST_READ) if host
-            else (repo_id != HOST_ID and permissions in (READ, WRITE))))
+    installation = host_installation if host else identity(False).installation
+    pin = validate_signer(item, installation, host)
+    require(positive(repo_id) and repo_id == pin.repository)
+    require(permissions == HOST_READ if host else permissions in (READ, WRITE))
     expected = HOST_READ if host else READ | WRITE
     path = f"/app/installations/{installation}"
     try:
@@ -68,8 +98,7 @@ def mint(item, repo_id, permissions, *, host_installation=None):
                                         repository_selection="selected")
                 and matches(doc["account"], id=policy.OWNER_ID, login=policy.OWNER)
                 and doc["suspended_at"] is None)
-        if not host:
-            require(doc["app_slug"] == policy.APP_SLUG)
+        require(doc["app_slug"] == pin.slug)
         require(doc["permissions"] in (expected, dict(expected, metadata="read")))
     except Exception:
         raise ValueError("App signer qualification failed") from None
@@ -184,6 +213,10 @@ def update(db, clause, *values):
 def submit(permit=None, *, host_get=None, read_exclusive_grant=None, signer=None,
            finish_host=None):
     """Caller supplies a trusted authority and target App signer. No replay, even on failure."""
+    require(callable(finish_host) and type(permit) is Permit)
+    pin = identity(False)
+    validate_signer(signer, pin.installation, False)
+    require(permit.repo_id == pin.repository)
     authority = protected_authority(host_get, read_exclusive_grant)
     check(permit, authority)
     p = permit
@@ -192,8 +225,7 @@ def submit(permit=None, *, host_get=None, read_exclusive_grant=None, signer=None
         reserve(db, p)
         with token(signer, name, p.repo_id, READ) as read:
             call = reader(read, name, number)
-            policy.verify_scope(call, name, profile, dict(INSTALLATION_ID=policy.INSTALLATION_ID,
-                                                         APP_SLUG=policy.APP_SLUG))
+            policy.verify_repository_scope(call, name, profile)
             first = policy.preflight(call, name, number, head, profile)
             node, base, review = first
             update(db, "node=?,base=?,review=? WHERE slot=1 AND node IS NULL",
@@ -213,8 +245,7 @@ def submit(permit=None, *, host_get=None, read_exclusive_grant=None, signer=None
                 require(matches(receipt, clientMutationId=p.grant_id)
                         and re.fullmatch("[A-Za-z0-9_-]{1,256}", entry))
                 update(db, "entry=? WHERE slot=1 AND entry IS NULL", entry)
-        if finish_host is not None:
-            finish_host()
+        finish_host()
         update(db, "revoked=? WHERE slot=1 AND entry=? AND revoked IS NULL", int(time.time()), entry)
         return entry
 
@@ -264,8 +295,7 @@ def verify_merge(*, signer):
         repo = f"repos/{policy.OWNER}/{name}"
         with token(signer, name, repo_id, READ) as read:
             call = reader(read, name, number)
-            policy.verify_scope(call, name, profile, dict(INSTALLATION_ID=policy.INSTALLATION_ID,
-                                                         APP_SLUG=policy.APP_SLUG))
+            policy.verify_repository_scope(call, name, profile)
             landed = call(f"{repo}/pulls/{pr}")
             sha = landed["merge_commit_sha"]
             require(matches(landed, node_id=node, number=pr, state="closed", merged=True)
