@@ -83,6 +83,11 @@ def api(path, *fields):
 def verify_scope(call, name, profile, env):
     require(env.get("INSTALLATION_ID") == INSTALLATION_ID and env.get("APP_SLUG") == APP_SLUG,
             "Unexpected App or installation identity.")
+    verify_repository_scope(call, name, profile)
+
+
+def verify_repository_scope(call, name, profile):
+    """Check repository scope after the caller has authenticated its App identity."""
     full = f"{OWNER}/{name}"
     scope = call("/installation/repositories?per_page=2")
     repositories = scope.get("repositories", [])
