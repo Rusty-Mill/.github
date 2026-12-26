@@ -8,8 +8,11 @@ from canary import hive as h
 class SignerTests(unittest.TestCase):
     def setUp(self):
         self.host = h.AppSigner(100, 45, Mock(return_value="host-jwt"))
-        self.target = h.AppSigner(200, int(h.admission.policy.INSTALLATION_ID),
-                                  Mock(return_value="target-jwt"))
+        self.target = h.AppSigner(200, 46, Mock(return_value="target-jwt"))
+        self.reader = h.admission.AppIdentity(100, 45, "observer-host", h.HOST_ID)
+        self.writer = h.admission.AppIdentity(200, 46, "target-test", 10)
+        self.enterContext(patch.multiple(h.admission, HOST_IDENTITY=self.reader,
+                                         TARGET_IDENTITY=self.writer))
         self.api = self.enterContext(patch.object(h.admission, "request", side_effect=self.inspect))
         self.edit = {}
 
@@ -23,7 +26,7 @@ class SignerTests(unittest.TestCase):
         permissions = h.HOST_READ if host else h.admission.READ | h.admission.WRITE
         policy = h.admission.policy
         result = dict(id=item.installation, app_id=item.app_id, suspended_at=None,
-                      app_slug="observer-host" if host else policy.APP_SLUG,
+                      app_slug="observer-host" if host else "target-test",
                       account=dict(id=policy.OWNER_ID, login=policy.OWNER),
                       target_type="Organization", target_id=policy.OWNER_ID,
                       repository_selection="selected", permissions=dict(permissions, metadata="read"))
@@ -64,6 +67,50 @@ class SignerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             target()
 
+        with self.assertRaises(ValueError):
+            host()
+
+    def test_invalid_pair_rejected_even_for_standalone_mint(self):
+        c = h.admission
+        for key, pin, other in (("HOST_IDENTITY", self.reader, self.writer),
+                                ("TARGET_IDENTITY", self.writer, self.reader)):
+            for change in (dict(app_id=5980572), dict(app_id=6312250), dict(app_id=True),
+                           dict(installation=195236441), dict(installation=187201990),
+                           dict(slug=c.policy.APP_SLUG), dict(slug="invalid/slug"),
+                           dict(app_id=other.app_id), dict(installation=other.installation),
+                           dict(slug=other.slug), dict(repository=other.repository)):
+                with self.subTest(key=key, change=change), patch.object(c, key, replace(pin, **change)):
+                    with self.assertRaises(ValueError):
+                        c.identity(False)
+            with patch.object(c, key, None), self.assertRaises(ValueError):
+                c.mint(self.target, 10, c.WRITE)
+        self.target.sign.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_repository_and_host_grant_cannot_redirect_signers(self):
+        c = h.admission
+        for permissions in (c.READ, c.WRITE):
+            with self.assertRaises(ValueError):
+                c.mint(self.target, 11, permissions)
+        with self.assertRaises(ValueError):
+            c.mint(replace(self.host, installation=47), h.HOST_ID, h.HOST_READ, host_installation=47)
+        self.host.sign.assert_not_called()
+        self.target.sign.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_inventory_write_access_rejected_before_post(self):
+        c = h.admission
+        self.edit = dict(permissions=c.READ | c.WRITE | dict(contents="write", pull_requests="write"))
+        with self.assertRaises(ValueError):
+            self.pair()[1]()
+        self.api.assert_called_once_with("GET", "/app/installations/46", "target-jwt")
+
+    def test_observer_still_requires_pilot_identity(self):
+        policy = h.admission.policy
+        with self.assertRaises(policy.Refused):
+            policy.verify_scope(self.api, "test", {}, dict(INSTALLATION_ID="46", APP_SLUG="target-test"))
+        self.api.assert_not_called()
+
     def test_no_leak_no_retry(self):
         self.target.sign.side_effect = RuntimeError("private")
         with self.assertRaisesRegex(ValueError, "^App signer qualification failed$"):
@@ -80,3 +127,10 @@ class SignerTests(unittest.TestCase):
         self.edit = dict(permissions=h.admission.READ)
         with self.assertRaises(ValueError):
             target()
+
+
+class DisabledPolicyTests(unittest.TestCase):
+    def test_release_has_no_enrollment(self):
+        self.assertIsNone(h.admission.HOST_IDENTITY)
+        self.assertIsNone(h.admission.TARGET_IDENTITY)
+        self.assertIs(h.LIVE_ENABLED, False)
