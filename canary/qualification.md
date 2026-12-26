@@ -3,6 +3,65 @@
 The launcher remains disabled. No production credentials, permissions or
 report selectors are changed. This contract adds no grant creation route.
 
+## D1. Existing dependencies and reuse decision
+
+At host base `cdd397e260f265709ca2c9545f1de8860d34630d`, the workflows
+`dottius-queue.yml`, `dottius-scheduled.yml` and `dottius-observe.yml`
+reference App 5980572 and DOTTIUS_QUEUE_PILOT_PRIVATE_KEY. The queue policy
+pins installation 187201990 and slug dottius-queue-pilot. Rusty Mill's
+[dottius-queue-pilot workflow](https://github.com/Rusty-Mill/rusty_mill/blob/9743aebbc102cfaf38a45001ba3958885e98d6ae/.github/workflows/dottius-queue-pilot.yml)
+also references this identity. These references establish dependencies.
+They do not establish that workflows are active or exhaust external users.
+
+The supplied inventory of 13 installations found no qualifying host reader.
+The pilot lacks selected-only scope and reports contents and pull_requests
+write access. Preserve it and dispatcher App 6312250 (installation 195236441
+in scripts/dottius_worker.py). Exclude both identities from both canary roles.
+Changing the pilot could interrupt observation. Narrowing its issued tokens
+would leave its signing authority overprivileged.
+
+## D2. Independent custody design
+
+Use two separately administered signing services with distinct non-exportable
+keys and separate access policies. Each service must authenticate the isolated
+launcher, restrict its caller to the reviewed release and role, and bind
+issuer, key version and short expiry internally. Deny generic payload signing.
+Keep keys and signing access away from the receiver, worker, repository
+workflows and ordinary collector processes. UID 1012 alone cannot distinguish
+the launcher from those processes. Require independently verified process
+isolation and negative access tests for each role before provisioning.
+Different Python callbacks alone cannot demonstrate isolation.
+
+Record only public identities, provider version, approved revision, time,
+scope checks and cleanup outcome. Never log a JWT, bearer, key or response
+body. Stop on ambiguous issuance and reconcile possible outstanding tokens
+even if no ledger entry exists. Require DELETE 204 and subsequent GET 401
+for each issued token. Block further attempts on uncertain cleanup.
+
+## D3. Proposed configuration and source boundary
+
+Both AppIdentity pins ship unset. A future reviewed release must bind each
+App ID, installation ID, exact slug and numeric repository ID together.
+No runtime input can enroll a signer. Keep LIVE_ENABLED false throughout
+qualification. Use two private organization Apps for Rusty-Mill (308844696)
+with selected repositories, no webhook or event subscriptions, and no
+additional permissions beyond implicit metadata read.
+
+| Role | Sole repository | Repository permissions |
+| --- | --- | --- |
+| Host | .github (1311273707) | contents and variables read |
+| Target | One independently chosen enrolled repository | actions, checks, contents and pull_requests read, merge_queues write |
+
+Verify the complete installation repository list independently. A narrowed
+token cannot prove the installation has only one repository. Require evidence
+of actual role permissions, token expiry, isolation, and revocation before
+any activation decision. Effective enqueue rights remain unproven. Do not
+broaden permissions to work around a failed check. App registration, key
+creation, provider deployment, credential probes, grants and queue operations
+are outside this source change.
+
+## Qualification and remaining gates
+
 A trusted caller supplies two AppSigner descriptors from independently
 authenticated configuration. Their callbacks must obtain short-lived App
 JWTs from separate isolated signing providers. Never accept a user token,

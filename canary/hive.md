@@ -23,7 +23,7 @@ The caller must provide separate short-lived App JWT signers. A dedicated
 host installation needs read-only contents, variables and metadata for
 Rusty-Mill/.github alone. Neither the existing dispatcher nor the target
 installation is accepted as that reader. The target signer is for the
-enrolled queue App. Never expose a raw key to PR code or pass a personal
+dedicated single-repository canary App described in [qualification](qualification.md). Never expose a raw key to PR code or pass a personal
 access token. Provisioning, verifying the available permissions and
 authorizing a live test remain separate decisions.
 

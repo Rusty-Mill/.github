@@ -30,7 +30,7 @@ LIVE_ENABLED = False  # No runtime override. Requires a separately reviewed sour
 
 def validate_pair(host, target, installation):
     admission.validate_signer(host, installation, True)
-    admission.validate_signer(target, int(admission.policy.INSTALLATION_ID), False)
+    admission.validate_signer(target, admission.identity(False).installation, False)
     require(host.app_id != target.app_id and host.sign is not target.sign)
 
 

@@ -16,7 +16,7 @@ a fresh SQLite backup. Provision SCHEMA once in the existing reports.db
 using the collector's ledger connection. Never replace it with a new copy.
 No experiment has been authorized by this change.
 
-The [disabled Hive launcher](hive.md) isolates three capabilities for submit.
+The [disabled Hive launcher](hive.md) isolates four capabilities for submit.
 
 * host_get reads live GitHub host metadata, branch protection and Actions
   variables with an authenticated read-only host App. No caching. It returns
@@ -29,7 +29,10 @@ The [disabled Hive launcher](hive.md) isolates three capabilities for submit.
   repository, PR, full head and original reported run ID. Check the running
   checkout against that revision. Return no permit on revocation, lost lock
   or uncertainty. Never derive the grant from arguments or an eligible report.
-* signer produces a short-lived JWT for the enrolled target App. Keep the
+* finish_host closes the launcher's host reader and verifies revocation
+  before recording cleanup. The library requires this callback. Only a
+  separately reviewed launcher can establish its provenance.
+* signer produces a short-lived JWT for the dedicated canary target App. Keep the
   key outside this module, the observer and dispatcher. Validate permission
   support before a live experiment. Only merge_queues write is requested for
   the mutation. If insufficient, stop for review. Never widen access on retry.

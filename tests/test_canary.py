@@ -41,7 +41,9 @@ class CanaryTests(unittest.TestCase):
         self.jwt_events = []
         self.installation_edit = {}
         self.signatures = iter(["target-read", "target-write"] + [f"follow-{i}" for i in range(15)])
-        self.signer = c.AppSigner(200, int(c.policy.INSTALLATION_ID), lambda: next(self.signatures))
+        self.enterContext(patch.multiple(c, HOST_IDENTITY=c.AppIdentity(100, 45, "host-test", c.HOST_ID),
+                                         TARGET_IDENTITY=c.AppIdentity(200, 46, "target-test", 10)))
+        self.signer = c.AppSigner(200, 46, lambda: next(self.signatures))
         for obj, key, value in [(c.reports, "DIRECTORY", folder), (c.policy, "CONFIG", config),
                                 (c, "request", self.api), (dottius_observe, "request", self.cleanup)]:
             mock = patch.object(obj, key, value)
@@ -67,7 +69,7 @@ class CanaryTests(unittest.TestCase):
                                  account=dict(login=c.policy.OWNER, id=c.policy.OWNER_ID),
                                  repository_selection="selected", suspended_at=None,
                                  permissions=c.HOST_READ if host else c.READ | c.WRITE,
-                                 app_slug=c.policy.APP_SLUG) | self.installation_edit
+                                 app_slug="host-test" if host else "target-test") | self.installation_edit
             if host:
                 self.assertEqual(body, dict(repository_ids=[c.HOST_ID], permissions=c.HOST_READ))
                 return 201, dict(token="host", permissions=c.HOST_READ, repositories=[
@@ -104,10 +106,19 @@ class CanaryTests(unittest.TestCase):
 
     def submit(self, authority=None):
         return c.submit(self.p, host_get=self.host_get, read_exclusive_grant=authority or (lambda: self.grant),
-                        signer=self.signer)
+                        signer=self.signer, finish_host=lambda: None)
 
     def row(self):
         return self.db.execute("SELECT entry, revoked, outcome FROM canary").fetchone()
+
+    def test_unconfigured_or_missing_cleanup_cannot_consume_slot(self):
+        with self.assertRaises(ValueError):
+            c.submit(self.p, host_get=self.host_get, read_exclusive_grant=lambda: self.grant,
+                     signer=self.signer)
+        with patch.object(c, "TARGET_IDENTITY", None), self.assertRaises(ValueError):
+            self.submit()
+        self.assertIsNone(self.row())
+        self.assertFalse(self.jwt_events)
 
     def test_no_default_or_stale_grant(self):
         with self.assertRaises(ValueError):
