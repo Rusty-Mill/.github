@@ -119,3 +119,11 @@ each use require more than five seconds by wall and monotonic deadlines.
 Cleanup still runs on expiry. Never retry an ambiguous issuance. External
 incident reconciliation, actual scope, isolation, token revocation and
 a mandatory trusted caller remain prerequisites. No activation authority.
+
+Sample UTC and the monotonic counter before signing. Immediately before
+the installation GET, the scoped POST and at bearer validation, carry
+forward the later of observed UTC and the previous UTC plus elapsed time.
+A backward step cannot restore lifetime spent in transit. Anchor the
+bearer's monotonic deadline to that conservative receipt time and retain
+the independent wall check on use. Reject a regressing counter during
+qualification. These checks still require a trusted initial clock.

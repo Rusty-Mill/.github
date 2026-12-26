@@ -98,6 +98,28 @@ def provider(host):
 
 
 @dataclass(frozen=True)
+class Clock:
+    """Carry the latest observed or elapsed-projected UTC across blocking calls."""
+    tick: float
+    utc: float
+
+    @classmethod
+    def sample(cls):
+        return cls(time.perf_counter(), time.time())
+
+    def advance(self, expires, maximum):
+        now = Clock.sample()
+        elapsed = now.tick - self.tick
+        require(elapsed >= 0 and expires - now.utc <= maximum)
+        return Clock(now.tick, max(now.utc, self.utc + elapsed))
+
+    def jwt_check(self, expires, start, budget):
+        now = self.advance(expires, 120)
+        require(now.tick - start <= budget and 5 < expires - now.utc <= 120)
+        return now
+
+
+@dataclass(frozen=True)
 class Lease:
     secret: str = field(repr=False)
     expires: float
@@ -108,14 +130,14 @@ class Lease:
         return self.secret
 
 
-def installation_lease(bearer, doc):
+def installation_lease(bearer, doc, issued):
     stamp = doc.get("expires_at")
     require(type(stamp) is str and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", stamp))
     expires = datetime.fromisoformat(stamp).timestamp()
-    start = time.perf_counter()
-    remaining = expires - time.time()
+    received = issued.advance(expires, 3600)
+    remaining = expires - received.utc
     require(30 < remaining <= 3600)
-    return Lease(bearer, expires, start + remaining)
+    return Lease(bearer, expires, received.tick + remaining)
 
 
 def identity(host):
@@ -155,14 +177,14 @@ def mint(item, repo_id, permissions, *, host_installation=None):
     try:
         role = "host" if host else ("target-read" if permissions == READ else "target-write")
         challenge = SigningRequest(item.provider, pin, role, item.revision, secrets.token_hex(32))
-        start = time.perf_counter()
+        start = Clock.sample()
         reply = item.sign(challenge)
         require(type(reply) is SigningReply and type(reply.request) is SigningRequest
-                and reply.request == challenge and positive(reply.expires)
-                and 5 < reply.expires - time.time() <= 120 and time.perf_counter() - start <= 5)
+                and reply.request == challenge and positive(reply.expires))
         jwt = reply.jwt
         require(type(jwt) is str and jwt.isascii() and jwt.isprintable()
                 and jwt.strip() == jwt and 0 < len(jwt) <= 8192)
+        signed = start.jwt_check(reply.expires, start.tick, 5)
         code, doc = request("GET", path, jwt)
         require(code == 200 and matches(doc, id=installation, app_id=item.app_id,
                                         target_type="Organization", target_id=policy.OWNER_ID,
@@ -171,11 +193,12 @@ def mint(item, repo_id, permissions, *, host_installation=None):
                 and doc["suspended_at"] is None)
         require(doc["app_slug"] == pin.slug)
         require(doc["permissions"] in (expected, dict(expected, metadata="read")))
-        require(5 < reply.expires - time.time() <= 120 and time.perf_counter() - start <= 10)
+        issued = signed.jwt_check(reply.expires, start.tick, 10)
     except Exception:
         raise ValueError("App signer qualification failed") from None
-    return request("POST", path + "/access_tokens", jwt,
-                   {"repository_ids": [repo_id], "permissions": permissions})
+    status, result = request("POST", path + "/access_tokens", jwt,
+                             {"repository_ids": [repo_id], "permissions": permissions})
+    return status, result, issued
 
 
 @dataclass(frozen=True)
@@ -235,14 +258,14 @@ def profile_for(repo_id, pr, head, registry):
 
 @contextmanager
 def token(signer, name, repo_id, permissions):
-    status, doc = mint(signer, repo_id, permissions)
+    status, doc, issued = mint(signer, repo_id, permissions)
     bearer = doc["token"]
     require(isinstance(bearer, str) and bearer.isascii() and bearer.isprintable() and bearer)
     try:
         repo, = doc["repositories"]
         require(status == 201 and matches(repo, full_name=f"{policy.OWNER}/{name}", id=repo_id)
                 and doc["permissions"] in (permissions, dict(permissions, metadata="read")))
-        yield installation_lease(bearer, doc)
+        yield installation_lease(bearer, doc, issued)
     finally:
         revoke(bearer)
 

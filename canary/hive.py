@@ -108,14 +108,14 @@ def exclusive():
 
 @contextmanager
 def host_reader(installation, sign, revision):
-    status, doc = admission.mint(sign, HOST_ID, HOST_READ, host_installation=installation)
+    status, doc, issued = admission.mint(sign, HOST_ID, HOST_READ, host_installation=installation)
     bearer = doc["token"]
     require(isinstance(bearer, str) and bearer and bearer.isascii() and bearer.isprintable())
     try:
         repo, = doc["repositories"]
         require(status == 201 and matches(repo, id=HOST_ID, full_name=ROOT.removeprefix("/repos/"))
                 and doc["permissions"] in (HOST_READ, dict(HOST_READ, metadata="read")))
-        lease = admission.installation_lease(bearer, doc)
+        lease = admission.installation_lease(bearer, doc, issued)
         allowed = {ROOT, f"{ROOT}/branches/{BRANCH}", f"{ROOT}/git/trees/{revision}?recursive=1"}
         allowed.update(f"{ROOT}/actions/variables/{name}" for name in
                        ("DOTTIUS_APP_QUEUE", "DOTTIUS_ORG_QUEUE_ENABLED", "DOTTIUS_OBSERVE_REVISION",

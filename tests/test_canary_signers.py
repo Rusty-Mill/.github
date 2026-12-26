@@ -43,6 +43,59 @@ class SignerTests(unittest.TestCase):
         return (lambda: h.admission.mint(self.host, h.HOST_ID, h.HOST_READ, host_installation=45)[1],
                 lambda: h.admission.mint(self.target, 10, h.admission.READ)[1])
 
+    def test_clock_during_signing(self):
+        with patch.object(time, "time", return_value=1000) as wall, patch.object(time, "perf_counter", return_value=10) as mono:
+            def sign(req):
+                wall.return_value, mono.return_value = 950, 14
+                return h.admission.SigningReply(req, 1009, "synthetic")
+            self.target.sign.side_effect = sign
+            with self.assertRaises(ValueError):
+                self.pair()[1]()
+            self.api.assert_not_called()
+
+    def test_clock_during_qualification(self):
+        for after, elapsed, allowed in ((948, 8.5, False), (1004, 1, False),
+                                        (1001, 1, True), (948, 3, False)):
+            with self.subTest(after=after, elapsed=elapsed), patch.object(time, "time", return_value=1000) as wall, \
+                    patch.object(time, "perf_counter", return_value=1001) as mono:
+                self.target.sign.side_effect = lambda r: h.admission.SigningReply(r, 1008, "synthetic")
+                def transport(method, *args):
+                    if method == "GET":
+                        wall.return_value, mono.return_value = after, 1001 + elapsed
+                    return self.inspect(method, *args)
+                self.api.reset_mock()
+                self.api.side_effect = transport
+                if allowed:
+                    self.assertEqual(self.pair()[1](), "synthetic")
+                else:
+                    with self.assertRaises(ValueError):
+                        self.pair()[1]()
+                self.assertEqual(self.api.call_count, 2 if allowed else 1)
+
+    def test_clock_before_receipt_and_cleanup(self):
+        c = h.admission
+        for expires, receipt, valid in ((4600, 1000, True), (1038, 980, False), (1040, 1010, False)):
+            with self.subTest(expires=expires), patch.object(time, "time", return_value=1000) as wall, \
+                    patch.object(time, "perf_counter", return_value=10) as mono, patch.object(c, "revoke") as revoke:
+                def transport(method, *args):
+                    if method == "GET":
+                        return self.inspect(method, *args)
+                    wall.return_value, mono.return_value = receipt, 18
+                    return 201, dict(token="fixture", permissions=c.READ,
+                                     repositories=[dict(id=10, full_name="Rusty-Mill/test")],
+                                     expires_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)))
+                self.api.side_effect = transport
+                entered = False
+                with self.assertRaises(ValueError):
+                    with c.token(self.target, "test", 10, c.READ) as lease:
+                        entered = True
+                        self.assertEqual(lease.current(), "fixture")
+                        self.assertEqual(lease.deadline, 3610)
+                        wall.return_value, mono.return_value = 4592, 3610.1
+                        lease.current()
+                self.assertEqual(entered, valid)
+                revoke.assert_called_once_with("fixture")
+
     def test_qualification_is_lazy_and_repeated(self):
         host, target = self.pair()
         self.api.assert_not_called()
@@ -179,8 +232,8 @@ class ExpiryTests(unittest.TestCase):
             for stamp in (None, False, "1970-01-01T00:00:30Z", "1970-01-01T01:00:01Z",
                           "1970-01-01T01:00:00+00:00", "1970-02-31T00:00:00Z"):
                 with self.assertRaises(ValueError):
-                    c.installation_lease("sensitive", dict(expires_at=stamp))
-            lease = c.installation_lease("sensitive", dict(expires_at="1970-01-01T01:00:00Z"))
+                    c.installation_lease("sensitive", dict(expires_at=stamp), c.Clock.sample())
+            lease = c.installation_lease("sensitive", dict(expires_at="1970-01-01T01:00:00Z"), c.Clock.sample())
             self.assertEqual(lease.current(), "sensitive")
             self.assertNotIn("sensitive", repr(lease))
             wall.return_value = 3595

@@ -95,7 +95,7 @@ class HiveTests(unittest.TestCase):
     def test_host_scope_and_paths(self):
         token = dict(token="host", expires_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+900)), repositories=[dict(id=h.HOST_ID, full_name="Rusty-Mill/.github")],
                      permissions=dict(h.HOST_READ))
-        with patch.object(h.admission, "mint", return_value=(201, token)) as api, patch.object(h, "revoke") as revoke:
+        with patch.object(h.admission, "mint", return_value=(201, token, h.admission.Clock.sample())) as api, patch.object(h, "revoke") as revoke:
             with h.host_reader(45, lambda: "host-jwt", self.permit.revision) as get:
                 with self.assertRaises(ValueError):
                     get("/other")
