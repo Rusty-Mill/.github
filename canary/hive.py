@@ -31,7 +31,7 @@ LIVE_ENABLED = False  # No runtime override. Requires a separately reviewed sour
 def validate_pair(host, target, installation):
     admission.validate_signer(host, installation, True)
     admission.validate_signer(target, admission.identity(False).installation, False)
-    require(host.app_id != target.app_id and host.sign is not target.sign)
+    require(host.app_id != target.app_id and host.revision == target.revision and host.sign is not target.sign)
 
 
 def trusted(info, kind):
@@ -115,6 +115,7 @@ def host_reader(installation, sign, revision):
         repo, = doc["repositories"]
         require(status == 201 and matches(repo, id=HOST_ID, full_name=ROOT.removeprefix("/repos/"))
                 and doc["permissions"] in (HOST_READ, dict(HOST_READ, metadata="read")))
+        lease = admission.installation_lease(bearer, doc)
         allowed = {ROOT, f"{ROOT}/branches/{BRANCH}", f"{ROOT}/git/trees/{revision}?recursive=1"}
         allowed.update(f"{ROOT}/actions/variables/{name}" for name in
                        ("DOTTIUS_APP_QUEUE", "DOTTIUS_ORG_QUEUE_ENABLED", "DOTTIUS_OBSERVE_REVISION",
@@ -122,7 +123,7 @@ def host_reader(installation, sign, revision):
 
         def get(path):
             require(path in allowed)
-            code, result = request("GET", path, bearer)
+            code, result = request("GET", path, lease.current())
             require(code == 200 and isinstance(result, dict))
             return result
         yield get
@@ -161,6 +162,7 @@ def launch(*, host_sign=None, target_sign=None):
     with exclusive() as (read, installation):
         permit = read()
         validate_pair(host_sign, target_sign, installation)
+        require(host_sign.revision == permit.revision)
         with ExitStack() as stack:
             get = stack.enter_context(host_reader(installation, host_sign, permit.revision))
             attest(get, permit)

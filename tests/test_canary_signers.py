@@ -1,4 +1,5 @@
 from dataclasses import replace
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -7,8 +8,13 @@ from canary import hive as h
 
 class SignerTests(unittest.TestCase):
     def setUp(self):
-        self.host = h.AppSigner(100, 45, Mock(return_value="host-jwt"))
-        self.target = h.AppSigner(200, 46, Mock(return_value="target-jwt"))
+        c = h.admission
+        self.enterContext(patch.multiple(c, HOST_PROVIDER=c.Provider("reader", "first", "v1"),
+                                         TARGET_PROVIDER=c.Provider("writer", "second", "v2")))
+        def channel(value):
+            return Mock(side_effect=lambda req: c.SigningReply(req, int(time.time())+90, value))
+        self.host = h.AppSigner(100, 45, c.HOST_PROVIDER, "e"*40, channel("host-jwt"))
+        self.target = h.AppSigner(200, 46, c.TARGET_PROVIDER, "e"*40, channel("target-jwt"))
         self.reader = h.admission.AppIdentity(100, 45, "observer-host", h.HOST_ID)
         self.writer = h.admission.AppIdentity(200, 46, "target-test", 10)
         self.enterContext(patch.multiple(h.admission, HOST_IDENTITY=self.reader,
@@ -111,6 +117,34 @@ class SignerTests(unittest.TestCase):
             policy.verify_scope(self.api, "test", {}, dict(INSTALLATION_ID="46", APP_SLUG="target-test"))
         self.api.assert_not_called()
 
+    def test_provider_mismatch_before_call(self):
+        c = h.admission
+        for bad in (None, c.HOST_PROVIDER, replace(c.TARGET_PROVIDER, key_version="v3"),
+                    replace(c.TARGET_PROVIDER, service="reader")):
+            with patch.object(c, "TARGET_PROVIDER", bad), self.assertRaises(ValueError):
+                self.pair()
+        self.target.sign.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_challenge_replay_and_wrong_role(self):
+        _, target = self.pair()
+        target()
+        prior = self.target.sign.call_args.args[0]
+        self.assertEqual(prior.role, "target-read")
+        for bad in (prior, replace(prior, role="host"), replace(prior, revision="d"*40)):
+            self.target.sign.side_effect = lambda req: h.admission.SigningReply(bad, int(time.time())+90, "hidden")
+            with self.assertRaises(ValueError):
+                target()
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_expired_or_long_reply(self):
+        with patch.object(time, "time", return_value=1000):
+            for expiry in (999, 1005, 1121, True):
+                self.target.sign.side_effect = lambda r: h.admission.SigningReply(r, expiry, "private")
+                with self.assertRaises(ValueError):
+                    self.pair()[1]()
+        self.api.assert_not_called()
+
     def test_no_leak_no_retry(self):
         self.target.sign.side_effect = RuntimeError("private")
         with self.assertRaisesRegex(ValueError, "^App signer qualification failed$"):
@@ -133,4 +167,26 @@ class DisabledPolicyTests(unittest.TestCase):
     def test_release_has_no_enrollment(self):
         self.assertIsNone(h.admission.HOST_IDENTITY)
         self.assertIsNone(h.admission.TARGET_IDENTITY)
+        self.assertIsNone(h.admission.HOST_PROVIDER)
+        self.assertIsNone(h.admission.TARGET_PROVIDER)
         self.assertIs(h.LIVE_ENABLED, False)
+
+
+class ExpiryTests(unittest.TestCase):
+    def test_utc_bounds_and_clock_changes(self):
+        c = h.admission
+        with patch.object(time, "time", return_value=0) as wall, patch.object(time, "perf_counter", return_value=1) as mono:
+            for stamp in (None, False, "1970-01-01T00:00:30Z", "1970-01-01T01:00:01Z",
+                          "1970-01-01T01:00:00+00:00", "1970-02-31T00:00:00Z"):
+                with self.assertRaises(ValueError):
+                    c.installation_lease("sensitive", dict(expires_at=stamp))
+            lease = c.installation_lease("sensitive", dict(expires_at="1970-01-01T01:00:00Z"))
+            self.assertEqual(lease.current(), "sensitive")
+            self.assertNotIn("sensitive", repr(lease))
+            wall.return_value = 3595
+            with self.assertRaises(ValueError):
+                lease.current()
+            wall.return_value = 10
+            mono.return_value = 3596
+            with self.assertRaises(ValueError):
+                lease.current()

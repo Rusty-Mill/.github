@@ -93,7 +93,7 @@ class HiveTests(unittest.TestCase):
                 read()
 
     def test_host_scope_and_paths(self):
-        token = dict(token="host", repositories=[dict(id=h.HOST_ID, full_name="Rusty-Mill/.github")],
+        token = dict(token="host", expires_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+900)), repositories=[dict(id=h.HOST_ID, full_name="Rusty-Mill/.github")],
                      permissions=dict(h.HOST_READ))
         with patch.object(h.admission, "mint", return_value=(201, token)) as api, patch.object(h, "revoke") as revoke:
             with h.host_reader(45, lambda: "host-jwt", self.permit.revision) as get:
@@ -101,10 +101,14 @@ class HiveTests(unittest.TestCase):
                     get("/other")
             self.assertEqual(api.call_count, 1)
             revoke.assert_called_once_with("host")
+            with patch.dict(token, expires_at=None), self.assertRaises(ValueError):
+                with h.host_reader(45, lambda: "host-jwt", self.permit.revision):
+                    self.fail()
+            self.assertEqual(revoke.call_count, 2)
             token["permissions"]["contents"] = "write"
             with self.assertRaises(ValueError), h.host_reader(45, lambda: "host-jwt", self.permit.revision):
                 self.fail()
-            self.assertEqual(revoke.call_count, 2)
+            self.assertEqual(revoke.call_count, 3)
 
     def test_authenticated_source(self):
         self.fixture_owner()
