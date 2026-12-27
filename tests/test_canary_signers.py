@@ -1,4 +1,5 @@
 from dataclasses import replace
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -7,8 +8,13 @@ from canary import hive as h
 
 class SignerTests(unittest.TestCase):
     def setUp(self):
-        self.host = h.AppSigner(100, 45, Mock(return_value="host-jwt"))
-        self.target = h.AppSigner(200, 46, Mock(return_value="target-jwt"))
+        c = h.admission
+        self.enterContext(patch.multiple(c, HOST_PROVIDER=c.Provider("reader", "first", "v1"),
+                                         TARGET_PROVIDER=c.Provider("writer", "second", "v2")))
+        def channel(value):
+            return Mock(side_effect=lambda req: c.SigningReply(req, int(time.time())+90, value))
+        self.host = h.AppSigner(100, 45, c.HOST_PROVIDER, "e"*40, channel("host-jwt"))
+        self.target = h.AppSigner(200, 46, c.TARGET_PROVIDER, "e"*40, channel("target-jwt"))
         self.reader = h.admission.AppIdentity(100, 45, "observer-host", h.HOST_ID)
         self.writer = h.admission.AppIdentity(200, 46, "target-test", 10)
         self.enterContext(patch.multiple(h.admission, HOST_IDENTITY=self.reader,
@@ -36,6 +42,95 @@ class SignerTests(unittest.TestCase):
         h.validate_pair(self.host, self.target, 45)
         return (lambda: h.admission.mint(self.host, h.HOST_ID, h.HOST_READ, host_installation=45)[1],
                 lambda: h.admission.mint(self.target, 10, h.admission.READ)[1])
+
+    def test_clock_during_signing(self):
+        with patch.object(time, "time", return_value=1000) as wall, patch.object(time, "perf_counter", return_value=10) as mono:
+            def sign(req):
+                wall.return_value, mono.return_value = 950, 14
+                return h.admission.SigningReply(req, 1009, "synthetic")
+            self.target.sign.side_effect = sign
+            with self.assertRaises(ValueError):
+                self.pair()[1]()
+            self.api.assert_not_called()
+
+    def test_clock_during_qualification(self):
+        for after, elapsed, allowed in ((948, 8.5, False), (1004, 1, False),
+                                        (1001, 1, True), (948, 3, False)):
+            with self.subTest(after=after, elapsed=elapsed), patch.object(time, "time", return_value=1000) as wall, \
+                    patch.object(time, "perf_counter", return_value=1001) as mono:
+                self.target.sign.side_effect = lambda r: h.admission.SigningReply(r, 1008, "synthetic")
+                def transport(method, *args):
+                    if method == "GET":
+                        wall.return_value, mono.return_value = after, 1001 + elapsed
+                    return self.inspect(method, *args)
+                self.api.reset_mock()
+                self.api.side_effect = transport
+                if allowed:
+                    self.assertEqual(self.pair()[1](), "synthetic")
+                else:
+                    with self.assertRaises(ValueError):
+                        self.pair()[1]()
+                self.assertEqual(self.api.call_count, 2 if allowed else 1)
+
+    def test_clock_before_receipt_and_cleanup(self):
+        c = h.admission
+        for expires, receipt, valid in ((4600, 1000, True), (1038, 980, False), (1040, 1010, False)):
+            with self.subTest(expires=expires), patch.object(time, "time", return_value=1000) as wall, \
+                    patch.object(time, "perf_counter", return_value=10) as mono, patch.object(c, "revoke") as revoke:
+                def transport(method, *args):
+                    if method == "GET":
+                        return self.inspect(method, *args)
+                    wall.return_value, mono.return_value = receipt, 18
+                    return 201, dict(token="fixture", permissions=c.READ,
+                                     repositories=[dict(id=10, full_name="Rusty-Mill/test")],
+                                     expires_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)))
+                self.api.side_effect = transport
+                entered = False
+                with self.assertRaises(ValueError):
+                    with c.token(self.target, "test", 10, c.READ) as lease:
+                        entered = True
+                        self.assertEqual(lease.current(), "fixture")
+                        self.assertEqual(lease.deadline, 3610)
+                        wall.return_value, mono.return_value = 4592, 3610.1
+                        lease.current()
+                self.assertEqual(entered, valid)
+                revoke.assert_called_once_with("fixture")
+
+    def test_repeated_host_and_target_use_after_rollback(self):
+        c = h.admission
+        for role in ("host", "read", "write"):
+            host = role == "host"
+            permissions = h.HOST_READ if host else (c.READ if role == "read" else c.WRITE)
+            repo = dict(id=h.HOST_ID, full_name="Rusty-Mill/.github") if host else dict(
+                id=10, full_name="Rusty-Mill/test")
+
+            def transport(method, *args):
+                if method == "GET":
+                    return self.inspect(method, *args)
+                mono.return_value = 18
+                return 201, dict(token="fixture", permissions=permissions, repositories=[repo],
+                                 expires_at="1970-01-01T01:16:40Z")
+
+            self.api.side_effect = transport
+            with self.subTest(role=role), patch.object(time, "time", return_value=1000) as wall, \
+                    patch.object(time, "perf_counter", return_value=10) as mono, \
+                    patch.object(h if host else c, "revoke") as revoke, \
+                    patch.object(h, "request", return_value=(200, {})) as api:
+                context = (h.host_reader(45, self.host, self.host.revision) if host else
+                           c.token(self.target, "test", 10, permissions))
+                accepted = False
+                with self.assertRaises(ValueError):
+                    with context as handle:
+                        use = (lambda: handle(h.ROOT)) if host else handle.current
+                        mono.return_value, wall.return_value = 20, 4593
+                        self.assertEqual(use(), {} if host else "fixture")
+                        accepted = True
+                        mono.return_value, wall.return_value = 28, 1003
+                        use()
+                self.assertTrue(accepted)
+                revoke.assert_called_once_with("fixture")
+                if host:
+                    api.assert_called_once_with("GET", h.ROOT, "fixture")
 
     def test_qualification_is_lazy_and_repeated(self):
         host, target = self.pair()
@@ -111,6 +206,34 @@ class SignerTests(unittest.TestCase):
             policy.verify_scope(self.api, "test", {}, dict(INSTALLATION_ID="46", APP_SLUG="target-test"))
         self.api.assert_not_called()
 
+    def test_provider_mismatch_before_call(self):
+        c = h.admission
+        for bad in (None, c.HOST_PROVIDER, replace(c.TARGET_PROVIDER, key_version="v3"),
+                    replace(c.TARGET_PROVIDER, service="reader")):
+            with patch.object(c, "TARGET_PROVIDER", bad), self.assertRaises(ValueError):
+                self.pair()
+        self.target.sign.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_challenge_replay_and_wrong_role(self):
+        _, target = self.pair()
+        target()
+        prior = self.target.sign.call_args.args[0]
+        self.assertEqual(prior.role, "target-read")
+        for bad in (prior, replace(prior, role="host"), replace(prior, revision="d"*40)):
+            self.target.sign.side_effect = lambda req: h.admission.SigningReply(bad, int(time.time())+90, "hidden")
+            with self.assertRaises(ValueError):
+                target()
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_expired_or_long_reply(self):
+        with patch.object(time, "time", return_value=1000):
+            for expiry in (999, 1005, 1121, True):
+                self.target.sign.side_effect = lambda r: h.admission.SigningReply(r, expiry, "private")
+                with self.assertRaises(ValueError):
+                    self.pair()[1]()
+        self.api.assert_not_called()
+
     def test_no_leak_no_retry(self):
         self.target.sign.side_effect = RuntimeError("private")
         with self.assertRaisesRegex(ValueError, "^App signer qualification failed$"):
@@ -133,4 +256,40 @@ class DisabledPolicyTests(unittest.TestCase):
     def test_release_has_no_enrollment(self):
         self.assertIsNone(h.admission.HOST_IDENTITY)
         self.assertIsNone(h.admission.TARGET_IDENTITY)
+        self.assertIsNone(h.admission.HOST_PROVIDER)
+        self.assertIsNone(h.admission.TARGET_PROVIDER)
         self.assertIs(h.LIVE_ENABLED, False)
+
+
+class ExpiryTests(unittest.TestCase):
+    def test_deadline_only_tightens(self):
+        c = h.admission
+        with patch.object(time, "time", return_value=1000) as wall, patch.object(time, "perf_counter", return_value=18) as mono:
+            lease = c.installation_lease("fixture", dict(expires_at="1970-01-01T01:16:40Z"), c.Clock(10, 1000))
+            self.assertEqual(lease.deadline, 3610)
+            for tick, utc, deadline in ((19, 1001, 3610), (20, 4593, 27), (21, 1003, 27)):
+                mono.return_value, wall.return_value = tick, utc
+                self.assertEqual(lease.current(), "fixture")
+                self.assertEqual(lease.deadline, deadline)
+            for tick in (20.5, 22, 28):
+                mono.return_value = tick
+                with self.assertRaises(ValueError):
+                    lease.current()
+
+    def test_utc_bounds_and_clock_changes(self):
+        c = h.admission
+        with patch.object(time, "time", return_value=0) as wall, patch.object(time, "perf_counter", return_value=1) as mono:
+            for stamp in (None, False, "1970-01-01T00:00:30Z", "1970-01-01T01:00:01Z",
+                          "1970-01-01T01:00:00+00:00", "1970-02-31T00:00:00Z"):
+                with self.assertRaises(ValueError):
+                    c.installation_lease("sensitive", dict(expires_at=stamp), c.Clock.sample())
+            lease = c.installation_lease("sensitive", dict(expires_at="1970-01-01T01:00:00Z"), c.Clock.sample())
+            self.assertEqual(lease.current(), "sensitive")
+            self.assertNotIn("sensitive", repr(lease))
+            wall.return_value = 3595
+            with self.assertRaises(ValueError):
+                lease.current()
+            wall.return_value = 10
+            mono.return_value = 3596
+            with self.assertRaises(ValueError):
+                lease.current()

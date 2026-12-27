@@ -43,7 +43,11 @@ class CanaryTests(unittest.TestCase):
         self.signatures = iter(["target-read", "target-write"] + [f"follow-{i}" for i in range(15)])
         self.enterContext(patch.multiple(c, HOST_IDENTITY=c.AppIdentity(100, 45, "host-test", c.HOST_ID),
                                          TARGET_IDENTITY=c.AppIdentity(200, 46, "target-test", 10)))
-        self.signer = c.AppSigner(200, 46, lambda: next(self.signatures))
+        self.enterContext(patch.multiple(c, HOST_PROVIDER=c.Provider("reader", "one", "v1"),
+                                         TARGET_PROVIDER=c.Provider("writer", "two", "v2")))
+        self.signer = c.AppSigner(200, 46, c.TARGET_PROVIDER, self.p.revision,
+                                  lambda req: c.SigningReply(req, int(time.time())+90, next(self.signatures)))
+        self.expiry = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+900))
         for obj, key, value in [(c.reports, "DIRECTORY", folder), (c.policy, "CONFIG", config),
                                 (c, "request", self.api), (dottius_observe, "request", self.cleanup)]:
             mock = patch.object(obj, key, value)
@@ -72,7 +76,7 @@ class CanaryTests(unittest.TestCase):
                                  app_slug="host-test" if host else "target-test") | self.installation_edit
             if host:
                 self.assertEqual(body, dict(repository_ids=[c.HOST_ID], permissions=c.HOST_READ))
-                return 201, dict(token="host", permissions=c.HOST_READ, repositories=[
+                return 201, dict(expires_at=self.expiry, token="host", permissions=c.HOST_READ, repositories=[
                     dict(id=c.HOST_ID, full_name="Rusty-Mill/.github")])
         if method == "GET":
             self.assertEqual(bearer, "read")
@@ -84,7 +88,7 @@ class CanaryTests(unittest.TestCase):
             self.assertEqual(body["repository_ids"], [10])
             permissions = body["permissions"]
             self.mints.append(permissions)
-            return 201, dict(token=permissions["merge_queues"], permissions=permissions,
+            return 201, dict(expires_at=self.expiry, token=permissions["merge_queues"], permissions=permissions,
                              repositories=self.fake.data["scope"]["repositories"])
         self.assertEqual(path, "/graphql")
         if body["query"] == c.policy.READ_QUERY:
@@ -254,6 +258,35 @@ class CanaryTests(unittest.TestCase):
         self.assertEqual(self.mints, [c.READ, c.WRITE])
         self.assertIsNone(self.row()[2])
 
+    def test_followup_clock_rollback_stops_before_second_read(self):
+        self.landed()
+        self.expiry = "1970-01-01T01:16:40Z"
+        reads = []
+
+        def transport(method, path, bearer, body=None):
+            result = self.api(method, path, bearer, body)
+            if method == "POST" and path.endswith("/access_tokens"):
+                mono.return_value = 18
+            elif bearer == "read":
+                reads.append(path)
+                mono.return_value, wall.return_value = 28, 1003
+            return result
+
+        original = c.installation_lease
+        def receive(*args):
+            lease = original(*args)
+            mono.return_value, wall.return_value = 20, 4593
+            return lease
+
+        with patch.object(time, "time", return_value=1000) as wall, \
+                patch.object(time, "perf_counter", return_value=10) as mono, \
+                patch.object(c, "installation_lease", receive), patch.object(c, "request", transport):
+            with self.assertRaises(ValueError):
+                c.verify_merge(signer=self.signer)
+        self.assertEqual(reads, ["/installation/repositories?per_page=2"])
+        self.assertEqual(self.probes, ["write", "read", "read"])
+        self.assertIsNone(self.row()[2])
+
     def test_verified_outcome(self):
         self.landed()
         result = c.verify_merge(signer=self.signer)
@@ -316,6 +349,38 @@ class CanaryTests(unittest.TestCase):
         self.assertFalse(self.posts)
         self.assertEqual(self.probes, ["write", "read"])
 
+    def test_wrong_release_before_reservation(self):
+        self.signer = replace(self.signer, revision="f"*40)
+        with self.assertRaises(ValueError):
+            self.submit()
+        self.assertIsNone(self.row())
+        self.assertFalse(self.jwt_events)
+
+    def test_invalid_read_expiry_revokes(self):
+        self.expiry = None
+        with self.assertRaises(ValueError):
+            self.submit()
+        self.assertEqual(self.probes, ["read"])
+        self.assertFalse(self.posts)
+
+    def test_invalid_write_expiry_revokes_both(self):
+        def change():
+            if self.mints:
+                self.expiry = "2000-01-01T00:00:00Z"
+            return self.grant
+        with self.assertRaises(ValueError):
+            self.submit(change)
+        self.assertEqual(self.probes, ["write", "read"])
+        self.assertFalse(self.posts)
+
+    def test_invalid_followup_expiry_revokes(self):
+        self.submit()
+        self.expiry = "invalid"
+        with self.assertRaises(ValueError):
+            c.verify_merge(signer=self.signer)
+        self.assertEqual(self.probes, ["write", "read", "read"])
+        self.assertIsNone(self.row()[2])
+
     def test_changed_head_before_write(self):
         def change():
             if self.mints:
@@ -341,7 +406,9 @@ class CanaryTests(unittest.TestCase):
                 patch.object(hive, "revoke", side_effect=ValueError) as revoke:
             with self.assertRaises(ValueError):
                 host_tokens = iter(["host-jwt"])
-                hive.launch(host_sign=c.AppSigner(100, 45, lambda: next(host_tokens)), target_sign=self.signer)
+                host_sign = c.AppSigner(100, 45, c.HOST_PROVIDER, self.p.revision,
+                                        lambda req: c.SigningReply(req, int(time.time())+90, next(host_tokens)))
+                hive.launch(host_sign=host_sign, target_sign=self.signer)
             revoke.assert_called_once_with("host")
         self.assertEqual(self.row(), ("ENTRY", None, None))
         self.assertEqual(self.jwt_events[:2], [

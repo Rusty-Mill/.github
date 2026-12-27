@@ -90,3 +90,46 @@ Standalone verify_merge requires the same target AppSigner descriptor as
 submission. All host, target read, target write and follow-up mints use
 admission.mint. It authenticates the installation and then presents that same
 JWT exactly once for the scoped request. A raw callback cannot mint a token.
+
+## D4 provider integration and expiry policy
+
+Both Provider pins ship unset alongside the unset App identities. A trusted
+launcher must bind its authenticated release to both signers. The host
+permit, target submission and follow-up ledger revision must agree with
+their signer's release. Each fixed request binds role, provider service,
+issuer, key version, repository, installation, App, revision and a fresh
+nonce. The injected channel returns a SigningReply for exactly that request.
+The provider must construct RS256 claims internally, enforce clock health
+and replay protection, and authenticate the confined caller. Never expose
+a generic signing endpoint. No production transport or key is included.
+
+Require independently authenticated, separately administered channels
+with provider-enforced key isolation and hard I/O timeouts. Reject a reply
+after five seconds and abandon qualification after ten seconds total
+before the token POST. Elapsed checks alone cannot interrupt blocked I/O.
+The provider reports JWT expiry in UTC epoch seconds, at most 120 seconds
+ahead with more than five seconds remaining. The JWT stays opaque here.
+GitHub authenticates the same JWT during installation inspection. An echo
+of a challenge cannot establish custody or independently verify JWT claims.
+
+Every usable installation bearer enters cleanup protection before scope
+and expiry checks. Require whole-second UTC expires_at ending in Z with
+more than 30 seconds and at most one hour remaining at receipt. Before
+each use require more than five seconds by wall and monotonic deadlines.
+Cleanup still runs on expiry. Never retry an ambiguous issuance. External
+incident reconciliation, actual scope, isolation, token revocation and
+a mandatory trusted caller remain prerequisites. No activation authority.
+
+Sample UTC and the monotonic counter before signing. Immediately before
+the installation GET, the scoped POST and at bearer validation, carry
+forward the later of observed UTC and the previous UTC plus elapsed time.
+A backward step cannot restore lifetime spent in transit. Anchor the
+bearer's monotonic deadline to that conservative receipt time and retain
+the independent wall check on use. Reject a regressing counter during
+qualification. These checks still require a trusted initial clock.
+
+During synchronous use each lease retains its last monotonic sample and
+the earliest deadline seen so far. A wall-clock advance can shorten the
+deadline. A subsequent rollback cannot extend it. Reject a regressing
+monotonic sample or five seconds or less remaining. Exit the token context
+and run cleanup on rejection. Never share a lease across callers.

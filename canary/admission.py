@@ -1,5 +1,7 @@
 """Single-use protected queue canary. No process entry point or credential discovery."""
 import hashlib
+import secrets
+from datetime import datetime
 import json
 import re
 import time
@@ -32,14 +34,6 @@ WRITE = dict(merge_queues="write")
 SHA = re.compile("[0-9a-f]{40}")
 
 
-@dataclass(frozen=True)
-class AppSigner:
-    """Identity from protected configuration. sign returns a fresh, short-lived App JWT."""
-    app_id: int
-    installation: int
-    sign: Callable[[], str] = field(repr=False)
-
-
 HOST_READ = {"contents": "read", "variables": "read"}
 
 
@@ -54,6 +48,103 @@ class AppIdentity:
 # Enroll both dedicated Apps together in a separately reviewed release.
 HOST_IDENTITY = None
 TARGET_IDENTITY = None
+
+
+@dataclass(frozen=True)
+class Provider:
+    service: str
+    issuer: str
+    key_version: str
+
+
+HOST_PROVIDER = None
+TARGET_PROVIDER = None
+
+
+@dataclass(frozen=True)
+class SigningRequest:
+    provider: Provider
+    identity: AppIdentity
+    role: str
+    revision: str
+    nonce: str
+
+
+@dataclass(frozen=True)
+class SigningReply:
+    request: SigningRequest
+    expires: int
+    jwt: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class AppSigner:
+    """The trusted launcher supplies a separately authenticated provider channel."""
+    app_id: int
+    installation: int
+    provider: Provider
+    revision: str
+    sign: Callable[[SigningRequest], SigningReply] = field(repr=False)
+
+
+def provider(host):
+    for item in (HOST_PROVIDER, TARGET_PROVIDER):
+        require(type(item) is Provider and all(
+            type(value) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value)
+            for value in (item.service, item.issuer, item.key_version)))
+    require(HOST_PROVIDER.service != TARGET_PROVIDER.service
+            and HOST_PROVIDER.issuer != TARGET_PROVIDER.issuer)
+    return HOST_PROVIDER if host else TARGET_PROVIDER
+
+
+@dataclass(frozen=True)
+class Clock:
+    """Carry the latest observed or elapsed-projected UTC across blocking calls."""
+    tick: float
+    utc: float
+
+    @classmethod
+    def sample(cls):
+        return cls(time.perf_counter(), time.time())
+
+    def advance(self, expires, maximum):
+        now = Clock.sample()
+        elapsed = now.tick - self.tick
+        require(elapsed >= 0 and expires - now.utc <= maximum)
+        return Clock(now.tick, max(now.utc, self.utc + elapsed))
+
+    def jwt_check(self, expires, start, budget):
+        now = self.advance(expires, 120)
+        require(now.tick - start <= budget and 5 < expires - now.utc <= 120)
+        return now
+
+
+@dataclass
+class Lease:
+    """One synchronous borrower. Each observation can only shorten the lease."""
+    secret: str = field(repr=False)
+    expires: float
+    deadline: float
+    last_tick: float
+
+    def current(self):
+        now = Clock.sample()
+        remaining = self.expires - now.utc
+        require(now.tick >= self.last_tick and 5 < remaining <= 3600)
+        self.last_tick = now.tick
+        self.deadline = min(self.deadline, now.tick + remaining)
+        require(self.deadline - now.tick > 5)
+        return self.secret
+
+
+def installation_lease(bearer, doc, issued):
+    stamp = doc.get("expires_at")
+    require(type(stamp) is str and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", stamp))
+    expires = datetime.fromisoformat(stamp).timestamp()
+    received = issued.advance(expires, 3600)
+    remaining = expires - received.utc
+    require(30 < remaining <= 3600)
+    return Lease(bearer, expires, received.tick + remaining, received.tick)
 
 
 def identity(host):
@@ -74,6 +165,8 @@ def identity(host):
 def validate_signer(item, installation, host):
     pin = identity(host)
     require(type(item) is AppSigner and positive(item.app_id) and positive(item.installation)
+            and type(item.provider) is Provider and item.provider == provider(host)
+            and type(item.revision) is str and SHA.fullmatch(item.revision)
             and callable(item.sign) and positive(installation) and item.app_id == pin.app_id
             and item.installation == installation == pin.installation)
     return pin
@@ -89,9 +182,16 @@ def mint(item, repo_id, permissions, *, host_installation=None):
     expected = HOST_READ if host else READ | WRITE
     path = f"/app/installations/{installation}"
     try:
-        jwt = item.sign()
+        role = "host" if host else ("target-read" if permissions == READ else "target-write")
+        challenge = SigningRequest(item.provider, pin, role, item.revision, secrets.token_hex(32))
+        start = Clock.sample()
+        reply = item.sign(challenge)
+        require(type(reply) is SigningReply and type(reply.request) is SigningRequest
+                and reply.request == challenge and positive(reply.expires))
+        jwt = reply.jwt
         require(type(jwt) is str and jwt.isascii() and jwt.isprintable()
                 and jwt.strip() == jwt and 0 < len(jwt) <= 8192)
+        signed = start.jwt_check(reply.expires, start.tick, 5)
         code, doc = request("GET", path, jwt)
         require(code == 200 and matches(doc, id=installation, app_id=item.app_id,
                                         target_type="Organization", target_id=policy.OWNER_ID,
@@ -100,10 +200,12 @@ def mint(item, repo_id, permissions, *, host_installation=None):
                 and doc["suspended_at"] is None)
         require(doc["app_slug"] == pin.slug)
         require(doc["permissions"] in (expected, dict(expected, metadata="read")))
+        issued = signed.jwt_check(reply.expires, start.tick, 10)
     except Exception:
         raise ValueError("App signer qualification failed") from None
-    return request("POST", path + "/access_tokens", jwt,
-                   {"repository_ids": [repo_id], "permissions": permissions})
+    status, result = request("POST", path + "/access_tokens", jwt,
+                             {"repository_ids": [repo_id], "permissions": permissions})
+    return status, result, issued
 
 
 @dataclass(frozen=True)
@@ -163,14 +265,14 @@ def profile_for(repo_id, pr, head, registry):
 
 @contextmanager
 def token(signer, name, repo_id, permissions):
-    status, doc = mint(signer, repo_id, permissions)
+    status, doc, issued = mint(signer, repo_id, permissions)
     bearer = doc["token"]
     require(isinstance(bearer, str) and bearer.isascii() and bearer.isprintable() and bearer)
     try:
         repo, = doc["repositories"]
         require(status == 201 and matches(repo, full_name=f"{policy.OWNER}/{name}", id=repo_id)
                 and doc["permissions"] in (permissions, dict(permissions, metadata="read")))
-        yield bearer
+        yield installation_lease(bearer, doc, issued)
     finally:
         revoke(bearer)
 
@@ -180,13 +282,13 @@ def reader(bearer, name, number):
         if path == "graphql":
             require(fields == ("-f", f"name={name}", "-F", f"number={number}",
                                "-f", "query=" + policy.READ_QUERY))
-            status, doc = request("POST", "/graphql", bearer, {
+            status, doc = request("POST", "/graphql", bearer.current(), {
                 "query": policy.READ_QUERY, "variables": {"name": name, "number": int(number)}})
             require("errors" not in doc)
         else:
             require(not fields and (path == "/installation/repositories?per_page=2"
                     or path.split("?")[0].split("/")[:3] == ["repos", policy.OWNER, name]))
-            status, doc = request("GET", "/" + path.lstrip("/"), bearer)
+            status, doc = request("GET", "/" + path.lstrip("/"), bearer.current())
         require(status == 200)
         return doc
     return call
@@ -216,7 +318,7 @@ def submit(permit=None, *, host_get=None, read_exclusive_grant=None, signer=None
     require(callable(finish_host) and type(permit) is Permit)
     pin = identity(False)
     validate_signer(signer, pin.installation, False)
-    require(permit.repo_id == pin.repository)
+    require(permit.repo_id == pin.repository and signer.revision == permit.revision)
     authority = protected_authority(host_get, read_exclusive_grant)
     check(permit, authority)
     p = permit
@@ -237,7 +339,7 @@ def submit(permit=None, *, host_get=None, read_exclusive_grant=None, signer=None
                 check(p, authority)
                 require(time.monotonic() - finished <= 5)
                 payload = dict(pullRequestId=node, expectedHeadOid=head, clientMutationId=p.grant_id)
-                code, result = request("POST", "/graphql", write,
+                code, result = request("POST", "/graphql", write.current(),
                                        {"query": MUTATION, "variables": {"input": payload}})
                 require(code == 200 and "errors" not in result)
                 receipt = result["data"]["enqueuePullRequest"]
@@ -288,9 +390,10 @@ def group_gate(call, repo, profile, pin, sha, pr, started):
 def verify_merge(*, signer):
     """Independent read-only follow-up. Never enqueue or infer a direct entry-to-group link."""
     with closing(reports.ledger(reports.DIRECTORY)) as db:
-        row, = db.execute("""SELECT repo_id,pr,head,node,base,entry,started,registry FROM canary
+        row, = db.execute("""SELECT repo_id,pr,head,node,base,entry,started,registry,revision FROM canary
             WHERE slot=1 AND entry IS NOT NULL AND revoked IS NOT NULL AND outcome IS NULL""")
-        repo_id, pr, head, node, base, entry, started, registry = row
+        repo_id, pr, head, node, base, entry, started, registry, revision = row
+        require(type(signer) is AppSigner and signer.revision == revision)
         name, _, number, _, profile = profile_for(repo_id, pr, head, registry)
         repo = f"repos/{policy.OWNER}/{name}"
         with token(signer, name, repo_id, READ) as read:
