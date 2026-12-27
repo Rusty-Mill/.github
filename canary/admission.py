@@ -119,14 +119,21 @@ class Clock:
         return now
 
 
-@dataclass(frozen=True)
+@dataclass
 class Lease:
+    """One synchronous borrower. Each observation can only shorten the lease."""
     secret: str = field(repr=False)
     expires: float
     deadline: float
+    last_tick: float
 
     def current(self):
-        require(5 < self.expires - time.time() <= 3600 and self.deadline - time.perf_counter() > 5)
+        now = Clock.sample()
+        remaining = self.expires - now.utc
+        require(now.tick >= self.last_tick and 5 < remaining <= 3600)
+        self.last_tick = now.tick
+        self.deadline = min(self.deadline, now.tick + remaining)
+        require(self.deadline - now.tick > 5)
         return self.secret
 
 
@@ -137,7 +144,7 @@ def installation_lease(bearer, doc, issued):
     received = issued.advance(expires, 3600)
     remaining = expires - received.utc
     require(30 < remaining <= 3600)
-    return Lease(bearer, expires, received.tick + remaining)
+    return Lease(bearer, expires, received.tick + remaining, received.tick)
 
 
 def identity(host):

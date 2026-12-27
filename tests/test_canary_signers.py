@@ -96,6 +96,42 @@ class SignerTests(unittest.TestCase):
                 self.assertEqual(entered, valid)
                 revoke.assert_called_once_with("fixture")
 
+    def test_repeated_host_and_target_use_after_rollback(self):
+        c = h.admission
+        for role in ("host", "read", "write"):
+            host = role == "host"
+            permissions = h.HOST_READ if host else (c.READ if role == "read" else c.WRITE)
+            repo = dict(id=h.HOST_ID, full_name="Rusty-Mill/.github") if host else dict(
+                id=10, full_name="Rusty-Mill/test")
+
+            def transport(method, *args):
+                if method == "GET":
+                    return self.inspect(method, *args)
+                mono.return_value = 18
+                return 201, dict(token="fixture", permissions=permissions, repositories=[repo],
+                                 expires_at="1970-01-01T01:16:40Z")
+
+            self.api.side_effect = transport
+            with self.subTest(role=role), patch.object(time, "time", return_value=1000) as wall, \
+                    patch.object(time, "perf_counter", return_value=10) as mono, \
+                    patch.object(h if host else c, "revoke") as revoke, \
+                    patch.object(h, "request", return_value=(200, {})) as api:
+                context = (h.host_reader(45, self.host, self.host.revision) if host else
+                           c.token(self.target, "test", 10, permissions))
+                accepted = False
+                with self.assertRaises(ValueError):
+                    with context as handle:
+                        use = (lambda: handle(h.ROOT)) if host else handle.current
+                        mono.return_value, wall.return_value = 20, 4593
+                        self.assertEqual(use(), {} if host else "fixture")
+                        accepted = True
+                        mono.return_value, wall.return_value = 28, 1003
+                        use()
+                self.assertTrue(accepted)
+                revoke.assert_called_once_with("fixture")
+                if host:
+                    api.assert_called_once_with("GET", h.ROOT, "fixture")
+
     def test_qualification_is_lazy_and_repeated(self):
         host, target = self.pair()
         self.api.assert_not_called()
@@ -226,6 +262,20 @@ class DisabledPolicyTests(unittest.TestCase):
 
 
 class ExpiryTests(unittest.TestCase):
+    def test_deadline_only_tightens(self):
+        c = h.admission
+        with patch.object(time, "time", return_value=1000) as wall, patch.object(time, "perf_counter", return_value=18) as mono:
+            lease = c.installation_lease("fixture", dict(expires_at="1970-01-01T01:16:40Z"), c.Clock(10, 1000))
+            self.assertEqual(lease.deadline, 3610)
+            for tick, utc, deadline in ((19, 1001, 3610), (20, 4593, 27), (21, 1003, 27)):
+                mono.return_value, wall.return_value = tick, utc
+                self.assertEqual(lease.current(), "fixture")
+                self.assertEqual(lease.deadline, deadline)
+            for tick in (20.5, 22, 28):
+                mono.return_value = tick
+                with self.assertRaises(ValueError):
+                    lease.current()
+
     def test_utc_bounds_and_clock_changes(self):
         c = h.admission
         with patch.object(time, "time", return_value=0) as wall, patch.object(time, "perf_counter", return_value=1) as mono:

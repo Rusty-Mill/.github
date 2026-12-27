@@ -127,3 +127,9 @@ A backward step cannot restore lifetime spent in transit. Anchor the
 bearer's monotonic deadline to that conservative receipt time and retain
 the independent wall check on use. Reject a regressing counter during
 qualification. These checks still require a trusted initial clock.
+
+During synchronous use each lease retains its last monotonic sample and
+the earliest deadline seen so far. A wall-clock advance can shorten the
+deadline. A subsequent rollback cannot extend it. Reject a regressing
+monotonic sample or five seconds or less remaining. Exit the token context
+and run cleanup on rejection. Never share a lease across callers.

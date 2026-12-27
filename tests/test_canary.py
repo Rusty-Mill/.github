@@ -258,6 +258,35 @@ class CanaryTests(unittest.TestCase):
         self.assertEqual(self.mints, [c.READ, c.WRITE])
         self.assertIsNone(self.row()[2])
 
+    def test_followup_clock_rollback_stops_before_second_read(self):
+        self.landed()
+        self.expiry = "1970-01-01T01:16:40Z"
+        reads = []
+
+        def transport(method, path, bearer, body=None):
+            result = self.api(method, path, bearer, body)
+            if method == "POST" and path.endswith("/access_tokens"):
+                mono.return_value = 18
+            elif bearer == "read":
+                reads.append(path)
+                mono.return_value, wall.return_value = 28, 1003
+            return result
+
+        original = c.installation_lease
+        def receive(*args):
+            lease = original(*args)
+            mono.return_value, wall.return_value = 20, 4593
+            return lease
+
+        with patch.object(time, "time", return_value=1000) as wall, \
+                patch.object(time, "perf_counter", return_value=10) as mono, \
+                patch.object(c, "installation_lease", receive), patch.object(c, "request", transport):
+            with self.assertRaises(ValueError):
+                c.verify_merge(signer=self.signer)
+        self.assertEqual(reads, ["/installation/repositories?per_page=2"])
+        self.assertEqual(self.probes, ["write", "read", "read"])
+        self.assertIsNone(self.row()[2])
+
     def test_verified_outcome(self):
         self.landed()
         result = c.verify_merge(signer=self.signer)
