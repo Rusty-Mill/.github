@@ -162,6 +162,47 @@ def identity(host):
     return reader if host else target
 
 
+@dataclass(frozen=True)
+class BrokerRequest:
+    identity: AppIdentity
+    provider: Provider
+    revision: str
+    operation: str
+    role: str
+    nonce: str
+
+
+@dataclass(frozen=True)
+class BrokerReply:
+    request: BrokerRequest
+    repository_name: str
+    expires_at: str
+    remaining: float
+    bearer: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class TargetClient:
+    """Only the authenticated exchange capability crosses into the launcher."""
+    app_id: int
+    installation: int
+    provider: Provider
+    revision: str
+    operation: str
+    exchange: Callable[[BrokerRequest], BrokerReply] = field(repr=False)
+
+
+def validate_client(item):
+    pin = identity(False)
+    require(type(item) is TargetClient and positive(item.app_id) and item.app_id == pin.app_id
+            and positive(item.installation) and item.installation == pin.installation
+            and type(item.provider) is Provider and item.provider == provider(False)
+            and type(item.revision) is str and SHA.fullmatch(item.revision)
+            and type(item.operation) is str and re.fullmatch("[a-zA-Z0-9_-]{16,80}", item.operation)
+            and callable(item.exchange))
+    return pin
+
+
 def validate_signer(item, installation, host):
     pin = identity(host)
     require(type(item) is AppSigner and positive(item.app_id) and positive(item.installation)
@@ -174,6 +215,12 @@ def validate_signer(item, installation, host):
 
 def mint(item, repo_id, permissions, *, host_installation=None):
     """Qualify the very same JWT used for this one installation-token POST."""
+    require(host_installation is not None)
+    return _exchange(item, repo_id, permissions, host_installation)
+
+
+def _exchange(item, repo_id, permissions, host_installation):
+    """Run only where the corresponding signing capability is held."""
     host = host_installation is not None
     installation = host_installation if host else identity(False).installation
     pin = validate_signer(item, installation, host)
@@ -205,6 +252,7 @@ def mint(item, repo_id, permissions, *, host_installation=None):
         raise ValueError("App signer qualification failed") from None
     status, result = request("POST", path + "/access_tokens", jwt,
                              {"repository_ids": [repo_id], "permissions": permissions})
+    require(type(result) is dict and result.get("token") != jwt)
     return status, result, issued
 
 
@@ -264,15 +312,30 @@ def profile_for(repo_id, pr, head, registry):
 
 
 @contextmanager
-def token(signer, name, repo_id, permissions):
-    status, doc, issued = mint(signer, repo_id, permissions)
-    bearer = doc["token"]
-    require(isinstance(bearer, str) and bearer.isascii() and bearer.isprintable() and bearer)
+def token(signer, name, repo_id, permissions, *, followup=False):
+    pin = validate_client(signer)
+    require(positive(repo_id) and pin.repository == repo_id and permissions in (READ, WRITE))
+    require(not followup or permissions == READ)
+    role = "verify" if followup else ("read" if permissions == READ else "write")
+    message = BrokerRequest(pin, signer.provider, signer.revision, signer.operation,
+                            role, secrets.token_hex(32))
+    start = Clock.sample()
     try:
-        repo, = doc["repositories"]
-        require(status == 201 and matches(repo, full_name=f"{policy.OWNER}/{name}", id=repo_id)
-                and doc["permissions"] in (permissions, dict(permissions, metadata="read")))
-        yield installation_lease(bearer, doc, issued)
+        reply = signer.exchange(message)
+    except Exception:
+        raise ValueError("Target broker refused or outcome unknown") from None
+    require(type(reply) is BrokerReply)
+    bearer = reply.bearer
+    require(type(bearer) is str and bearer.isascii() and bearer.isprintable() and bearer)
+    try:
+        require(type(reply.request) is BrokerRequest and reply.request == message
+                and reply.repository_name == name)
+        lease = installation_lease(bearer, {"expires_at": reply.expires_at}, start)
+        # Monotonic clocks are local. Charge the full RPC against the remote budget.
+        require(type(reply.remaining) is float and 0 < reply.remaining <= 3600)
+        lease.deadline = min(lease.deadline, start.tick + reply.remaining)
+        require(lease.deadline - lease.last_tick > 30)
+        yield lease
     finally:
         revoke(bearer)
 
@@ -314,10 +377,10 @@ def update(db, clause, *values):
 
 def submit(permit=None, *, host_get=None, read_exclusive_grant=None, signer=None,
            finish_host=None):
-    """Caller supplies a trusted authority and target App signer. No replay, even on failure."""
+    """Caller supplies a trusted authority and target broker client. No replay, even on failure."""
     require(callable(finish_host) and type(permit) is Permit)
-    pin = identity(False)
-    validate_signer(signer, pin.installation, False)
+    pin = validate_client(signer)
+    require(signer.operation == permit.grant_id)
     require(permit.repo_id == pin.repository and signer.revision == permit.revision)
     authority = protected_authority(host_get, read_exclusive_grant)
     check(permit, authority)
@@ -390,13 +453,14 @@ def group_gate(call, repo, profile, pin, sha, pr, started):
 def verify_merge(*, signer):
     """Independent read-only follow-up. Never enqueue or infer a direct entry-to-group link."""
     with closing(reports.ledger(reports.DIRECTORY)) as db:
-        row, = db.execute("""SELECT repo_id,pr,head,node,base,entry,started,registry,revision FROM canary
+        row, = db.execute("""SELECT repo_id,pr,head,node,base,entry,started,registry,revision,grant_id FROM canary
             WHERE slot=1 AND entry IS NOT NULL AND revoked IS NOT NULL AND outcome IS NULL""")
-        repo_id, pr, head, node, base, entry, started, registry, revision = row
-        require(type(signer) is AppSigner and signer.revision == revision)
+        repo_id, pr, head, node, base, entry, started, registry, revision, operation = row
+        validate_client(signer)
+        require(signer.revision == revision and signer.operation == operation)
         name, _, number, _, profile = profile_for(repo_id, pr, head, registry)
         repo = f"repos/{policy.OWNER}/{name}"
-        with token(signer, name, repo_id, READ) as read:
+        with token(signer, name, repo_id, READ, followup=True) as read:
             call = reader(read, name, number)
             policy.verify_repository_scope(call, name, profile)
             landed = call(f"{repo}/pulls/{pr}")

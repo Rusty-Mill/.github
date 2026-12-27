@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from canary import admission as c
+from canary.target_broker import TargetBroker
 from scripts import dottius_observe
 from test_dottius_queue import Fake, HEAD, TIP, NAME, FULL, PROFILES, WORKFLOW
 
@@ -45,9 +46,14 @@ class CanaryTests(unittest.TestCase):
                                          TARGET_IDENTITY=c.AppIdentity(200, 46, "target-test", 10)))
         self.enterContext(patch.multiple(c, HOST_PROVIDER=c.Provider("reader", "one", "v1"),
                                          TARGET_PROVIDER=c.Provider("writer", "two", "v2")))
-        self.signer = c.AppSigner(200, 46, c.TARGET_PROVIDER, self.p.revision,
+        private = c.AppSigner(200, 46, c.TARGET_PROVIDER, self.p.revision,
                                   lambda req: c.SigningReply(req, int(time.time())+90, next(self.signatures)))
         self.expiry = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+900))
+        # Independent fixture authorization per call for negative retry tests.
+        def exchange(message):
+            return TargetBroker(private, NAME, self.p.grant_id, lambda _: True).exchange(message)
+        self.signer = c.TargetClient(200, 46, c.TARGET_PROVIDER, self.p.revision,
+                                     self.p.grant_id, exchange)
         for obj, key, value in [(c.reports, "DIRECTORY", folder), (c.policy, "CONFIG", config),
                                 (c, "request", self.api), (dottius_observe, "request", self.cleanup)]:
             mock = patch.object(obj, key, value)
@@ -275,7 +281,10 @@ class CanaryTests(unittest.TestCase):
         original = c.installation_lease
         def receive(*args):
             lease = original(*args)
-            mono.return_value, wall.return_value = 20, 4593
+            if not getattr(receive, "broker_checked", False):
+                receive.broker_checked = True
+            else:
+                mono.return_value, wall.return_value = 20, 4593
             return lease
 
         with patch.object(time, "time", return_value=1000) as wall, \

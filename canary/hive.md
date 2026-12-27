@@ -19,10 +19,10 @@ writes. The launcher's authenticated GitHub tree comparison checks runtime
 files again before requesting target credentials. A running Python module
 cannot establish trust in its own loader.
 
-The caller must provide separate short-lived App JWT signers. A dedicated
+The caller supplies a host signer and an authenticated TargetClient. A dedicated
 host installation needs read-only contents, variables and metadata for
 Rusty-Mill/.github alone. Neither the existing dispatcher nor the target
-installation is accepted as that reader. The target signer is for the
+installation is accepted as that reader. The separate broker holds the target signer for the
 dedicated single-repository canary App described in [qualification](qualification.md). Never expose a raw key to PR code or pass a personal
 access token. Provisioning, verifying the available permissions and
 authorizing a live test remain separate decisions.

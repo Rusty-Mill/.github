@@ -62,9 +62,8 @@ are outside this source change.
 
 ## Qualification and remaining gates
 
-A trusted caller supplies two AppSigner descriptors from independently
-authenticated configuration. Their callbacks must obtain short-lived App
-JWTs from separate isolated signing providers. Never accept a user token,
+The launcher receives a host AppSigner and a TargetClient. Only the isolated
+target broker receives the target AppSigner. Never accept a user token,
 a raw key, or signer configuration from a PR, report or event. Each token
 request first checks the installation with that same App JWT. Installation
 metadata must match the configured App, installation, organization, selected
@@ -86,15 +85,49 @@ fresh preflights, native gates, original receipt and verified cleanup.
 Production bootstrap, system permission checks, live activation and any
 change to reporting configuration require separate authorization.
 
-Standalone verify_merge requires the same target AppSigner descriptor as
-submission. All host, target read, target write and follow-up mints use
-admission.mint. It authenticates the installation and then presents that same
-JWT exactly once for the scoped request. A raw callback cannot mint a token.
+## Target broker boundary
+
+The launcher passes a fixed BrokerRequest through TargetClient.exchange.
+The operation must match the permit or the original ledger grant ID.
+Only read, write and verify are defined. The broker maps verify to read
+permissions. No caller-supplied URL, token, permission map or signing
+payload is accepted. The trusted broker constructor receives the enrolled
+repository name, authorized operation and private signer independently.
+The shared exchange routine runs inside the broker for target requests.
+It checks the installation and issues one scoped request with the same
+JWT. The host reader continues to use admission.mint for host access only.
+
+Deploy nothing from this change. target_broker.py is separate source,
+excluded from the Hive runtime. No listener, key lookup, service unit,
+transport implementation or durable authorization store is provided.
+An in-process bound method is for offline fixtures only. It offers no
+isolation. A production adapter must authenticate both endpoints, confine
+the caller to the reviewed release, decode only the exact typed schema,
+enforce timeouts and redact every error. Never deserialize Python objects
+from the network. Never give the launcher a handle to the private signer.
+
+The required consume callback must independently authenticate the caller,
+check operation, role, expiry, phase, reservation and writer fencing,
+and atomically spend that role before signing. It must reject duplicates
+across processes and restarts even with fresh nonces. The local spent set
+only guards one broker instance. An ambiguous failure burns the role.
+Reconcile independently before any further action. No automatic retries.
+
+The broker verifies scope and expiry, then returns only the bound request,
+expiration, remaining lifetime and scoped installation bearer. The client
+charges the whole exchange against that budget. The broker revokes a known
+bearer on validation failure. After handoff the launcher owns cleanup.
+Lost delivery requires separate reconciliation. The App JWT stays inside
+the broker. A compromised launcher could still reuse an issued write
+bearer within its scope until revocation or expiry. Single-use issuance
+cannot enforce one mutation. A mutation proxy would require separate review.
+
+See the [registration walkthrough](app-registration.md) for future planning.
 
 ## D4 provider integration and expiry policy
 
 Both Provider pins ship unset alongside the unset App identities. A trusted
-launcher must bind its authenticated release to both signers. The host
+launcher and broker must independently authenticate the approved release. The host
 permit, target submission and follow-up ledger revision must agree with
 their signer's release. Each fixed request binds role, provider service,
 issuer, key version, repository, installation, App, revision and a fresh

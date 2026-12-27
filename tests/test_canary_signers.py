@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from canary import hive as h
+from canary.target_broker import TargetBroker
 
 
 class SignerTests(unittest.TestCase):
@@ -14,7 +15,11 @@ class SignerTests(unittest.TestCase):
         def channel(value):
             return Mock(side_effect=lambda req: c.SigningReply(req, int(time.time())+90, value))
         self.host = h.AppSigner(100, 45, c.HOST_PROVIDER, "e"*40, channel("host-jwt"))
-        self.target = h.AppSigner(200, 46, c.TARGET_PROVIDER, "e"*40, channel("target-jwt"))
+        self.private = h.AppSigner(200, 46, c.TARGET_PROVIDER, "e"*40, channel("target-jwt"))
+        self.operation = "g"*24
+        self.target = c.TargetClient(200, 46, c.TARGET_PROVIDER, "e"*40, self.operation,
+                                     lambda msg: TargetBroker(self.private, "test", self.operation,
+                                                              lambda _: True).exchange(msg))
         self.reader = h.admission.AppIdentity(100, 45, "observer-host", h.HOST_ID)
         self.writer = h.admission.AppIdentity(200, 46, "target-test", 10)
         self.enterContext(patch.multiple(h.admission, HOST_IDENTITY=self.reader,
@@ -24,7 +29,11 @@ class SignerTests(unittest.TestCase):
 
     def inspect(self, method, path, token, body=None):
         if method == "POST":
-            return 201, token
+            if token == "host-jwt":
+                return 201, dict(token="host-fixture")
+            return 201, dict(token="target-fixture", permissions=body["permissions"],
+                             repositories=[dict(id=10, full_name="Rusty-Mill/test")],
+                             expires_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+900)))
         self.assertEqual(method, "GET")
         host = token == "host-jwt"
         item = self.host if host else self.target
@@ -40,15 +49,19 @@ class SignerTests(unittest.TestCase):
 
     def pair(self):
         h.validate_pair(self.host, self.target, 45)
-        return (lambda: h.admission.mint(self.host, h.HOST_ID, h.HOST_READ, host_installation=45)[1],
-                lambda: h.admission.mint(self.target, 10, h.admission.READ)[1])
+        return (lambda: h.admission.mint(self.host, h.HOST_ID, h.HOST_READ, host_installation=45)[1]["token"],
+                self.target_read)
+
+    def target_read(self):
+        with patch.object(h.admission, "revoke"), h.admission.token(self.target, "test", 10, h.admission.READ) as lease:
+            return lease.current()
 
     def test_clock_during_signing(self):
         with patch.object(time, "time", return_value=1000) as wall, patch.object(time, "perf_counter", return_value=10) as mono:
             def sign(req):
                 wall.return_value, mono.return_value = 950, 14
                 return h.admission.SigningReply(req, 1009, "synthetic")
-            self.target.sign.side_effect = sign
+            self.private.sign.side_effect = sign
             with self.assertRaises(ValueError):
                 self.pair()[1]()
             self.api.assert_not_called()
@@ -58,7 +71,7 @@ class SignerTests(unittest.TestCase):
                                         (1001, 1, True), (948, 3, False)):
             with self.subTest(after=after, elapsed=elapsed), patch.object(time, "time", return_value=1000) as wall, \
                     patch.object(time, "perf_counter", return_value=1001) as mono:
-                self.target.sign.side_effect = lambda r: h.admission.SigningReply(r, 1008, "synthetic")
+                self.private.sign.side_effect = lambda r: h.admission.SigningReply(r, 1008, "synthetic")
                 def transport(method, *args):
                     if method == "GET":
                         wall.return_value, mono.return_value = after, 1001 + elapsed
@@ -66,7 +79,7 @@ class SignerTests(unittest.TestCase):
                 self.api.reset_mock()
                 self.api.side_effect = transport
                 if allowed:
-                    self.assertEqual(self.pair()[1](), "synthetic")
+                    self.assertEqual(self.pair()[1](), "target-fixture")
                 else:
                     with self.assertRaises(ValueError):
                         self.pair()[1]()
@@ -90,7 +103,7 @@ class SignerTests(unittest.TestCase):
                     with c.token(self.target, "test", 10, c.READ) as lease:
                         entered = True
                         self.assertEqual(lease.current(), "fixture")
-                        self.assertEqual(lease.deadline, 3610)
+                        self.assertEqual(lease.deadline, 3602)  # 3592 left at broker, less eight in transit
                         wall.return_value, mono.return_value = 4592, 3610.1
                         lease.current()
                 self.assertEqual(entered, valid)
@@ -132,15 +145,80 @@ class SignerTests(unittest.TestCase):
                 if host:
                     api.assert_called_once_with("GET", h.ROOT, "fixture")
 
+    def test_broker_returns_only_scoped_lease_and_rejects_fresh_nonce_replay(self):
+        c = h.admission
+        consume = Mock(return_value=True)
+        broker = TargetBroker(self.private, "test", self.operation, consume)
+        req = c.BrokerRequest(self.writer, c.TARGET_PROVIDER, "e"*40, self.operation, "write", "a"*64)
+        reply = broker.exchange(req)
+        self.assertEqual(reply.bearer, "target-fixture")
+        self.assertNotIn("target-fixture", repr(reply))
+        self.assertNotIn("target-jwt", str(vars(reply)))
+        self.assertEqual(self.api.call_args.args[-1], dict(repository_ids=[10], permissions=c.WRITE))
+        for nonce in ("a", "b"):
+            with self.assertRaises(ValueError):
+                broker.exchange(replace(req, nonce=nonce*64))
+        consume.assert_called_once_with(req)
+        self.private.sign.assert_called_once()
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_broker_policy_and_authority_before_signing(self):
+        c = h.admission
+        consume = Mock(return_value=1)
+        broker = TargetBroker(self.private, "test", self.operation, consume)
+        req = c.BrokerRequest(self.writer, c.TARGET_PROVIDER, "e"*40, self.operation, "read", "a"*64)
+        for edit in (dict(role="admin"), dict(identity=self.reader), dict(provider=c.HOST_PROVIDER),
+                     dict(nonce=""), dict(operation="z"*24), dict(revision="d"*40)):
+            with self.assertRaises(ValueError):
+                broker.exchange(replace(req, **edit))
+        consume.assert_not_called()
+        with self.assertRaises(ValueError):
+            broker.exchange(req)
+        with self.assertRaises(ValueError):
+            c.mint(self.private, 10, c.READ)
+        with self.assertRaises(ValueError):
+            h.validate_pair(self.host, self.private, 45)
+        self.private.sign.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_ambiguous_broker_post_burns_role_and_redacts_failure(self):
+        c = h.admission
+        def transport(method, *args):
+            if method == "POST":
+                raise TimeoutError("target-jwt")
+            return self.inspect(method, *args)
+        self.api.side_effect = transport
+        req = c.BrokerRequest(self.writer, c.TARGET_PROVIDER, "e"*40, self.operation, "verify", "a"*64)
+        broker = TargetBroker(self.private, "test", self.operation, lambda _: True)
+        for _ in range(2):
+            with self.assertRaises(ValueError) as error:
+                broker.exchange(req)
+            self.assertIsNone(error.exception.__context__)
+            self.assertNotIn("target-jwt", str(error.exception))
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_client_rejects_unbound_or_short_reply_with_cleanup(self):
+        c = h.admission
+        for mismatch, remaining in ((True, 600.0), (False, 30.0)):
+            def exchange(message):
+                if mismatch:
+                    message = replace(message, role="write")
+                expiry = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+900))
+                return c.BrokerReply(message, "test", expiry, remaining, "fixture")
+            with patch.object(c, "revoke") as revoke, self.assertRaises(ValueError):
+                with c.token(replace(self.target, exchange=exchange), "test", 10, c.READ):
+                    self.fail()
+            revoke.assert_called_once_with("fixture")
+
     def test_qualification_is_lazy_and_repeated(self):
         host, target = self.pair()
         self.api.assert_not_called()
-        self.assertEqual((host(), target(), target()), ("host-jwt", "target-jwt", "target-jwt"))
+        self.assertEqual((host(), target(), target()), ("host-fixture", "target-fixture", "target-fixture"))
         self.assertEqual(self.api.call_count, 6)
         self.assertNotIn("host-jwt", repr(self.host))
 
     def test_aliased_or_wrong_identity(self):
-        for change in (dict(app_id=100), dict(installation=45), dict(sign=self.host.sign),
+        for change in (dict(app_id=100), dict(installation=45), dict(exchange=self.host.sign),
                        dict(installation=42), dict(app_id=True)):
             with self.assertRaises(ValueError):
                 h.validate_pair(self.host, replace(self.target, **change), 45)
@@ -178,19 +256,21 @@ class SignerTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         c.identity(False)
             with patch.object(c, key, None), self.assertRaises(ValueError):
-                c.mint(self.target, 10, c.WRITE)
-        self.target.sign.assert_not_called()
+                with c.token(self.target, "test", 10, c.WRITE):
+                    self.fail()
+        self.private.sign.assert_not_called()
         self.api.assert_not_called()
 
     def test_repository_and_host_grant_cannot_redirect_signers(self):
         c = h.admission
         for permissions in (c.READ, c.WRITE):
             with self.assertRaises(ValueError):
-                c.mint(self.target, 11, permissions)
+                with c.token(self.target, "test", 11, permissions):
+                    self.fail()
         with self.assertRaises(ValueError):
             c.mint(replace(self.host, installation=47), h.HOST_ID, h.HOST_READ, host_installation=47)
         self.host.sign.assert_not_called()
-        self.target.sign.assert_not_called()
+        self.private.sign.assert_not_called()
         self.api.assert_not_called()
 
     def test_inventory_write_access_rejected_before_post(self):
@@ -212,16 +292,16 @@ class SignerTests(unittest.TestCase):
                     replace(c.TARGET_PROVIDER, service="reader")):
             with patch.object(c, "TARGET_PROVIDER", bad), self.assertRaises(ValueError):
                 self.pair()
-        self.target.sign.assert_not_called()
+        self.private.sign.assert_not_called()
         self.api.assert_not_called()
 
     def test_challenge_replay_and_wrong_role(self):
         _, target = self.pair()
         target()
-        prior = self.target.sign.call_args.args[0]
+        prior = self.private.sign.call_args.args[0]
         self.assertEqual(prior.role, "target-read")
         for bad in (prior, replace(prior, role="host"), replace(prior, revision="d"*40)):
-            self.target.sign.side_effect = lambda req: h.admission.SigningReply(bad, int(time.time())+90, "hidden")
+            self.private.sign.side_effect = lambda req: h.admission.SigningReply(bad, int(time.time())+90, "hidden")
             with self.assertRaises(ValueError):
                 target()
         self.assertEqual(self.api.call_count, 2)
@@ -229,16 +309,16 @@ class SignerTests(unittest.TestCase):
     def test_expired_or_long_reply(self):
         with patch.object(time, "time", return_value=1000):
             for expiry in (999, 1005, 1121, True):
-                self.target.sign.side_effect = lambda r: h.admission.SigningReply(r, expiry, "private")
+                self.private.sign.side_effect = lambda r: h.admission.SigningReply(r, expiry, "private")
                 with self.assertRaises(ValueError):
                     self.pair()[1]()
         self.api.assert_not_called()
 
     def test_no_leak_no_retry(self):
-        self.target.sign.side_effect = RuntimeError("private")
-        with self.assertRaisesRegex(ValueError, "^App signer qualification failed$"):
+        self.private.sign.side_effect = RuntimeError("private")
+        with self.assertRaisesRegex(ValueError, "^Target broker refused or outcome unknown$"):
             self.pair()[1]()
-        self.target.sign.assert_called_once()
+        self.private.sign.assert_called_once()
         self.api.assert_not_called()
 
     def test_permission_expansion_rejected(self):

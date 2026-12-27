@@ -32,7 +32,7 @@ The [disabled Hive launcher](hive.md) isolates four capabilities for submit.
 * finish_host closes the launcher's host reader and verifies revocation
   before recording cleanup. The library requires this callback. Only a
   separately reviewed launcher can establish its provenance.
-* signer produces a short-lived JWT for the dedicated canary target App. Keep the
+* signer is a TargetClient for the isolated broker. Keep the target JWT and
   key outside this module, the observer and dispatcher. Validate permission
   support before a live experiment. Only merge_queues write is requested for
   the mutation. If insufficient, stop for review. Never widen access on retry.
@@ -57,7 +57,7 @@ experiment even if a check, token request or network operation failed.
   is uncertain. Reconcile separately. A successful return requires explicit
   revocation and verification of both target tokens and the launcher host token.
 * An entry with revoked permits read-only verify_merge using the same
-  trusted checkout and signer. It accepts only a landed merge with the
+  trusted checkout and operation-bound broker client. It accepts only a landed merge with the
   original base and head as its two ordered parents, exact landed SHA tested
   by first-attempt merge_group CI, enrolled workflow blobs, providers and
   successful jobs. It stores the verified result after read-token cleanup.
