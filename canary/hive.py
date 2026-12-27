@@ -30,8 +30,8 @@ LIVE_ENABLED = False  # No runtime override. Requires a separately reviewed sour
 
 def validate_pair(host, target, installation):
     admission.validate_signer(host, installation, True)
-    admission.validate_signer(target, admission.identity(False).installation, False)
-    require(host.app_id != target.app_id and host.revision == target.revision and host.sign is not target.sign)
+    admission.validate_client(target)
+    require(host.app_id != target.app_id and host.revision == target.revision and host.sign is not target.exchange)
 
 
 def trusted(info, kind):
@@ -162,7 +162,7 @@ def launch(*, host_sign=None, target_sign=None):
     with exclusive() as (read, installation):
         permit = read()
         validate_pair(host_sign, target_sign, installation)
-        require(host_sign.revision == permit.revision)
+        require(host_sign.revision == permit.revision and target_sign.operation == permit.grant_id)
         with ExitStack() as stack:
             get = stack.enter_context(host_reader(installation, host_sign, permit.revision))
             attest(get, permit)
