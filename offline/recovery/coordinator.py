@@ -65,6 +65,12 @@ class _TrackedSimulator(Simulator):
 
 
 class Writer:
+    _profile = 0
+
+    def _samples(self, req, read_at):
+        # Only the original fixture uses the simulator's paired defaults.
+        return None
+
     def __init__(self, directory, approvals):
         self._root = Path(directory).resolve()
         self._allowed = {}
@@ -75,6 +81,7 @@ class Writer:
             r8.check(slot not in self._allowed)
             self._allowed[slot] = req
         with _exclusive(self._root) as (db, epoch):
+            r8.check(db.execute("PRAGMA user_version").fetchone() == (self._profile,))
             self._epoch = epoch + 1
             db.execute("UPDATE fence SET epoch=?", (self._epoch,))
 
@@ -142,4 +149,7 @@ class Writer:
                 r8.check(prior is not None and req.cycle > prior.attempted_cycle)
                 # Even death before proof staging burns this readback cycle.
                 sim.mark(req)
-            return sim.run(req, start=req.issued, read_at=read_at)
+            samples = self._samples(req, read_at)
+            if self._profile:
+                r8.check(type(samples) is tuple)
+            return sim.run(req, start=req.issued, read_at=read_at, samples=samples)
