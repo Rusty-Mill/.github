@@ -1,0 +1,178 @@
+{
+  "Host": {
+    "app": 6422073,
+    "installation": 198304298,
+    "repository": 1311273707,
+    "a": {
+      "before": "c813edf728fb1cdb47ae8746e888a65569a0d3bed7208ebc9d6f0cc75771af6c",
+      "cluster": "arn:aws:ecs:us-east-1:111111111111:cluster/host-cluster",
+      "definition": "cb335602a241cbf78aa575931c6379d67a1ffe85112b57df08a52dd0adb59b39",
+      "service": "arn:aws:ecs:us-east-1:111111111111:service/host-cluster/host-service",
+      "taskDefinition": "arn:aws:ecs:us-east-1:111111111111:task-definition/host-signer:7"
+    },
+    "current": {
+      "serviceArn": "arn:aws:ecs:us-east-1:111111111111:service/host-cluster/host-service",
+      "clusterArn": "arn:aws:ecs:us-east-1:111111111111:cluster/host-cluster",
+      "taskDefinition": "arn:aws:ecs:us-east-1:111111111111:task-definition/host-signer:1",
+      "enableExecuteCommand": false,
+      "networkConfiguration": {
+        "awsvpcConfiguration": {
+          "subnets": [
+            "subnet-Host-1",
+            "subnet-Host-2"
+          ],
+          "securityGroups": [
+            "sg-Host-1"
+          ],
+          "assignPublicIp": "DISABLED"
+        }
+      },
+      "desiredCount": 1,
+      "deploymentController": {
+        "type": "ECS"
+      },
+      "platformVersion": "1.4.0",
+      "pendingCount": 0,
+      "runningCount": 1,
+      "taskInventory": [
+        {
+          "id": "fixture-task",
+          "enableExecuteCommand": false
+        }
+      ],
+      "capacityProviderStrategy": [],
+      "loadBalancers": [],
+      "serviceRegistries": [],
+      "serviceConnectConfiguration": {
+        "enabled": false
+      }
+    },
+    "definition": {
+      "taskDefinitionArn": "arn:aws:ecs:us-east-1:111111111111:task-definition/host-signer:7",
+      "taskRoleArn": "arn:aws:iam::111111111111:role/HiveHostSignerTask",
+      "executionRoleArn": "arn:aws:iam::111111111111:role/HiveHostExecution",
+      "taskRoleId": "role-id-Host",
+      "executionRoleId": "execution-id-Host",
+      "networkMode": "awsvpc",
+      "requiresCompatibilities": [
+        "FARGATE"
+      ],
+      "cpu": "256",
+      "memory": "512",
+      "containerDefinitions": [
+        {
+          "name": "host",
+          "image": "registry.invalid/host@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "resolvedImageDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "command": [
+            "approved"
+          ],
+          "environment": [
+            {
+              "name": "LIVE_ENABLED",
+              "value": "false"
+            }
+          ],
+          "essential": true,
+          "secrets": [],
+          "mountPoints": []
+        }
+      ],
+      "volumes": []
+    },
+    "proposed": {
+      "cluster": "arn:aws:ecs:us-east-1:111111111111:cluster/host-cluster",
+      "service": "arn:aws:ecs:us-east-1:111111111111:service/host-cluster/host-service",
+      "taskDefinition": "arn:aws:ecs:us-east-1:111111111111:task-definition/host-signer:7",
+      "enableExecuteCommand": false
+    }
+  },
+  "Target": {
+    "app": 6422121,
+    "installation": 198304596,
+    "repository": 1347460591,
+    "a": {
+      "before": "30d4c73a57a49e93cc74f757afecef6d685d6b5a4ed5833673276e9c69e8268f",
+      "cluster": "arn:aws:ecs:us-west-2:222222222222:cluster/target-cluster",
+      "definition": "75c713b9a7052bb1db6c8c558e327a8b94058205b9bab82fcf7a44f3706a4c3b",
+      "service": "arn:aws:ecs:us-west-2:222222222222:service/target-cluster/target-service",
+      "taskDefinition": "arn:aws:ecs:us-west-2:222222222222:task-definition/target-broker:9"
+    },
+    "current": {
+      "serviceArn": "arn:aws:ecs:us-west-2:222222222222:service/target-cluster/target-service",
+      "clusterArn": "arn:aws:ecs:us-west-2:222222222222:cluster/target-cluster",
+      "taskDefinition": "arn:aws:ecs:us-west-2:222222222222:task-definition/target-broker:1",
+      "enableExecuteCommand": false,
+      "networkConfiguration": {
+        "awsvpcConfiguration": {
+          "subnets": [
+            "subnet-Target-1",
+            "subnet-Target-2"
+          ],
+          "securityGroups": [
+            "sg-Target-1"
+          ],
+          "assignPublicIp": "DISABLED"
+        }
+      },
+      "desiredCount": 1,
+      "deploymentController": {
+        "type": "ECS"
+      },
+      "platformVersion": "1.4.0",
+      "pendingCount": 0,
+      "runningCount": 1,
+      "taskInventory": [
+        {
+          "id": "fixture-task",
+          "enableExecuteCommand": false
+        }
+      ],
+      "capacityProviderStrategy": [],
+      "loadBalancers": [],
+      "serviceRegistries": [],
+      "serviceConnectConfiguration": {
+        "enabled": false
+      }
+    },
+    "definition": {
+      "taskDefinitionArn": "arn:aws:ecs:us-west-2:222222222222:task-definition/target-broker:9",
+      "taskRoleArn": "arn:aws:iam::222222222222:role/HiveTargetBrokerTask",
+      "executionRoleArn": "arn:aws:iam::222222222222:role/HiveTargetExecution",
+      "taskRoleId": "role-id-Target",
+      "executionRoleId": "execution-id-Target",
+      "networkMode": "awsvpc",
+      "requiresCompatibilities": [
+        "FARGATE"
+      ],
+      "cpu": "256",
+      "memory": "512",
+      "containerDefinitions": [
+        {
+          "name": "target",
+          "image": "registry.invalid/target@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "resolvedImageDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "command": [
+            "approved"
+          ],
+          "environment": [
+            {
+              "name": "LIVE_ENABLED",
+              "value": "false"
+            }
+          ],
+          "essential": true,
+          "secrets": [],
+          "mountPoints": []
+        }
+      ],
+      "volumes": []
+    },
+    "proposed": {
+      "cluster": "arn:aws:ecs:us-west-2:222222222222:cluster/target-cluster",
+      "service": "arn:aws:ecs:us-west-2:222222222222:service/target-cluster/target-service",
+      "taskDefinition": "arn:aws:ecs:us-west-2:222222222222:task-definition/target-broker:9",
+      "enableExecuteCommand": false
+    }
+  }
+}
