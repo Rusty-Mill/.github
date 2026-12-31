@@ -68,7 +68,7 @@ def _commit(store):
     store.commit()
 
 
-def _advance(scope, revision, kind, now, *, item=None, inputs=None):
+def _advance(scope, revision, kind, now, *, item=None, inputs=None, confirm=None):
     require(review.tick(revision) and review.tick(now))
     with locked(scope) as (db, stores, rows, state):
         require(revision == state.revision)
@@ -92,6 +92,12 @@ def _advance(scope, revision, kind, now, *, item=None, inputs=None):
             result = manifest.assess(updated.plan, evidence, updated.history,
                                      prior=updated.prior, now=now, watermark=updated.watermark,
                                      launcher=launcher, service=service)
+
+            # The internal composition may only narrow a result to a stop.
+            if (confirm is not None and result not in (
+                    review.Result.RETIRE_VERSION, review.Result.STOP_AND_RECONCILE)
+                    and confirm(tuple(rows), updated, result) is not True):
+                result = review.Result.STOP_AND_RECONCILE
 
         # The retained boundary must advance first. A split halts future reads.
         for store in (db, *stores):
